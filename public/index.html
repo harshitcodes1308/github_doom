@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>RepoScroll</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root { --gold: #ffb400; --bg: #0b0d12; --fg: #f4f6fb; --muted: #97a0b3; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+
+  /* native vertical swipe — no physics lib */
+  .feed { height: 100dvh; overflow-y: scroll; scroll-snap-type: y mandatory; scroll-behavior: smooth; }
+  .card { position: relative; height: 100dvh; scroll-snap-align: start; display: flex;
+    flex-direction: column; justify-content: flex-end; padding: 20px; overflow: hidden; }
+  .card .bg { position: absolute; inset: 0; z-index: 0; opacity: .9; }
+  .card > * { position: relative; z-index: 1; }
+
+  .topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 5; display: flex;
+    justify-content: space-between; align-items: center; padding: 12px 16px;
+    background: linear-gradient(#000a, #0000); }
+  .brand { font-weight: 700; letter-spacing: -.02em; }
+  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+  .btn { background: #fff2; border: 1px solid #fff3; padding: 8px 14px; border-radius: 999px; backdrop-filter: blur(6px); }
+
+  .head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .head img { width: 34px; height: 34px; border-radius: 50%; background: #fff3; }
+  .head .repo { font-size: 20px; font-weight: 700; letter-spacing: -.02em; }
+  .head .owner { color: var(--muted); }
+  .lang { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #888; }
+
+  .desc { font-size: 17px; margin: 6px 0 14px; max-width: 42ch; text-shadow: 0 1px 8px #0008; }
+  .topics { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .topic { font-size: 12px; color: var(--fg); background: #fff2; padding: 3px 9px; border-radius: 999px; }
+
+  .stats { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; color: var(--fg); }
+  .stat b { font-size: 17px; }
+  .stat span { color: var(--muted); font-size: 12px; display: block; }
+  .velocity { color: var(--gold); font-weight: 600; }
+
+  .actions { display: flex; gap: 10px; align-items: center; padding-bottom: env(safe-area-inset-bottom); }
+  .action { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 56px;
+    background: #fff1; border: 1px solid #fff2; border-radius: 14px; padding: 10px 6px; font-size: 11px; color: var(--muted); }
+  .action .ico { font-size: 22px; line-height: 1; }
+  .action.on { color: var(--gold); border-color: var(--gold); }
+  .action.on .ico { transform: scale(1.15); transition: transform .18s cubic-bezier(.2,1.4,.4,1); }
+
+  .hint { position: fixed; bottom: 14px; left: 0; right: 0; text-align: center; color: var(--muted); font-size: 12px; z-index: 4; pointer-events: none; }
+  .banner { position: fixed; top: 52px; left: 12px; right: 12px; z-index: 6; background: #3a2f00; color: #ffe08a;
+    border: 1px solid #6b5600; padding: 8px 12px; border-radius: 10px; font-size: 13px; display: none; }
+
+  /* README / saved bottom sheet */
+  .sheet { position: fixed; inset: 0; z-index: 20; background: #000c; display: none; }
+  .sheet.open { display: block; }
+  .sheet .panel { position: absolute; bottom: 0; left: 0; right: 0; max-height: 80dvh; overflow: auto;
+    background: #14171f; border-radius: 16px 16px 0 0; padding: 18px; }
+  .sheet h3 { margin-bottom: 10px; }
+  .sheet pre { white-space: pre-wrap; word-break: break-word; font-size: 13px; color: #cfd6e4; }
+  .sheet .close { position: absolute; top: 12px; right: 16px; font-size: 22px; }
+  .saved-item { padding: 10px 0; border-bottom: 1px solid #ffffff14; }
+  .saved-item a { color: var(--fg); text-decoration: none; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">🌀 RepoScroll</div>
+    <div style="display:flex; gap:8px">
+      <button class="btn" id="savedBtn">🔖 <span id="savedCount">0</span></button>
+      <button class="btn" id="authBtn">Connect GitHub</button>
+    </div>
+  </div>
+  <div class="banner" id="banner"></div>
+  <div class="feed" id="feed"></div>
+  <div class="hint" id="hint">swipe up for next ·  double-tap to ⭐</div>
+
+  <div class="sheet" id="sheet">
+    <div class="panel">
+      <button class="close" id="sheetClose">×</button>
+      <h3 id="sheetTitle"></h3>
+      <div id="sheetBody"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

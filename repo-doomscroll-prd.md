@@ -1,0 +1,98 @@
+# PRD: RepoScroll — A Doomscrolling Feed for GitHub Repos
+
+## 1. Overview
+RepoScroll is a swipeable, full-screen discovery feed for GitHub repositories — TikTok/Tinder UX applied to open source discovery. Users scroll through trending and rising repos, and can star repos directly on their real GitHub account without leaving the feed.
+
+**Problem:** GitHub's own trending page is static, unpersonalized, and boring. Discovery of good repos happens mostly through Twitter/Reddit luck.
+
+**Solution:** An infinite, addictive, personalized feed where starring a repo in-app stars it on GitHub itself — zero friction, real signal.
+
+## 2. Goals
+- Make discovering new repos as addictive and effortless as scrolling Reels
+- Every star given in-app = a real GitHub star on the origin repo (core seamless requirement)
+- Build a feed that gets smarter the more you swipe
+
+### Non-goals (v1)
+- No commenting/discussion layer
+- No custom ML ranking model (rule-based weighting only for v1)
+- No monetization/sponsored cards in v1
+
+## 3. Target User
+Developers who browse GitHub trending/Twitter for repo discovery, hackathon builders, students exploring new stacks, OSS enthusiasts who like collecting/starring projects.
+
+## 4. Core User Flow
+1. User lands on feed → sees trending repo card immediately (no login required to browse)
+2. User swipes/scrolls to next card
+3. User taps ⭐ or double-taps card → prompted to connect GitHub (OAuth) if not connected → repo gets starred on their real GitHub account
+4. Star button fills gold + micro animation confirms it synced to GitHub
+5. Swipe right = save to in-app "Later" list; swipe left = skip (feed learns)
+
+## 5. The Seamless Star Mechanic (Core Requirement)
+
+This is the feature that makes the product real, not a toy. The in-app star must be a genuine GitHub star.
+
+**How it works:**
+- User connects GitHub via OAuth (scope: `public_repo`, which grants access to star/unstar repos on their behalf)
+- Tapping ⭐ in RepoScroll calls GitHub's REST API: `PUT /user/starred/{owner}/{repo}` using the user's OAuth token
+- Unstarring (un-tap) calls `DELETE /user/starred/{owner}/{repo}` — keeps it fully bidirectional and honest
+- On load, RepoScroll checks `GET /user/starred/{owner}/{repo}` (or a batched check) to show correct star state per card, so a repo they've already starred shows as gold from the start
+- No shadow/fake star count is kept in RepoScroll's own DB for display — the repo's real GitHub star count is always fetched live (or cached briefly), so numbers never diverge from reality
+- Token stored server-side (encrypted), never exposed to client; all star/unstar calls proxied through RepoScroll's backend
+
+**Edge cases to handle:**
+- Rate limits: GitHub allows 5,000 authenticated requests/hour per user token — batch star-status checks, don't fire one per card render
+- Revoked access: if OAuth token is invalidated, star button shows a reconnect prompt instead of silently failing
+- Already-starred repos: don't double-call the API, just reflect true state
+
+## 6. Card Design
+- **Header:** repo name, owner avatar, language dot + name
+- **Body:** repo banner/og-image if available, else auto-generated gradient card with description + top code snippet (syntax highlighted)
+- **Stats overlay:** live star count, fork count, "active Xd ago", velocity badge ("🔥 +200 stars this week")
+- **Social proof:** top 3-4 contributor avatars, bottom-left
+- **Actions:** ⭐ Star (real GitHub star), 🔖 Save for later, 📖 Expand README (bottom sheet), ⋯ menu (Open in GitHub / Copy clone command / Share)
+
+## 7. Feed Algorithm (v1, rule-based)
+**Pool sources:**
+- GitHub Trending (daily/weekly/monthly, all languages)
+- "Rising velocity" repos — young repos (<6 months) gaining stars fast, pulled via GitHub Search API sorted by recent star growth
+
+**Ranking weights:**
+- +2 languages/topics user has starred before
+- +1 topics user has saved (even if not starred)
+- -2 topics user has skipped repeatedly
+- Wildcard injection: 1 unfamiliar-language repo every 5-6 cards to avoid echo chamber
+
+## 8. Gamification / Retention
+- Daily discovery streak counter
+- Weekly recap card: "You starred 12 repos this week, mostly Rust 🦀"
+- "Your Stack" profile — auto-built from real GitHub stars over time, shareable
+
+## 9. Tech Stack
+- **Frontend:** Next.js, Tailwind, Framer Motion (swipe physics)
+- **Auth:** GitHub OAuth App (scope: `public_repo`)
+- **Backend:** Next.js API routes / Node backend proxying all GitHub API calls
+- **Data:** Supabase — stores saved/skip history, streaks, cached trending pool (NOT star counts, those stay live from GitHub)
+- **Caching:** Redis or edge cache for trending pool refresh (every 15-30 min) to stay under GitHub API rate limits
+
+## 10. GitHub API Endpoints Used
+| Purpose | Endpoint |
+|---|---|
+| OAuth login | `github.com/login/oauth/authorize` (scope: public_repo) |
+| Star a repo | `PUT /user/starred/{owner}/{repo}` |
+| Unstar a repo | `DELETE /user/starred/{owner}/{repo}` |
+| Check star status | `GET /user/starred/{owner}/{repo}` |
+| Trending pool | GitHub Search API (`/search/repositories`, sorted by stars, filtered by date range) since there's no official trending endpoint |
+| Repo details | `GET /repos/{owner}/{repo}` |
+| README preview | `GET /repos/{owner}/{repo}/readme` |
+
+## 11. Success Metrics
+- Daily active swipers
+- Stars-per-session (real GitHub stars given, not vanity in-app metric)
+- 7-day retention / streak continuation rate
+- Avg cards viewed per session
+
+## 12. Roadmap
+**Phase 1 (MVP):** Swipeable feed, GitHub trending pool, real star/unstar via OAuth, save/skip
+**Phase 2:** Personalized ranking weights, weekly recap, streaks, "Your Stack" profile
+**Phase 3:** Topic-based filtering/onboarding, wildcard tuning, share cards
+**Later:** Sponsored/promoted repo slots, richer README rendering, team/org discovery mode

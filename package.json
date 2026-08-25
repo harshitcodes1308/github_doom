@@ -1,0 +1,11 @@
+{
+  "name": "reposcroll",
+  "version": "0.1.0",
+  "description": "A doomscrolling feed for GitHub repos — real stars via OAuth. Zero dependencies.",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node server.js --selftest"
+  },
+  "license": "MIT"
+}
