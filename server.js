@@ -8,8 +8,8 @@ const path = require('path');
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
-const CLIENT_ID = process.env.GITHUB_CLIENT_ID;
-const CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
+const CLIENT_ID = (process.env.GITHUB_CLIENT_ID || '').trim() || undefined;
+const CLIENT_SECRET = (process.env.GITHUB_CLIENT_SECRET || '').trim(); // trim: stray quotes/spaces in .env break the token exchange
 const APP_TOKEN = process.env.GITHUB_TOKEN; // optional: raises the public-feed rate limit
 const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-insecure-secret-change-me';
 const SCOPE = 'public_repo';
@@ -62,6 +62,8 @@ function gh(pathOrUrl, { method = 'GET', token } = {}) {
 
 // owner/repo only — blocks path traversal / SSRF into the GitHub URL
 const validRepo = (s) => /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s);
+// language / topic filter values that go into the search query
+const validQuery = (s) => /^[A-Za-z0-9+#.\- ]{1,30}$/.test(s);
 const daysAgo = (iso) => Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
 
 function card(r) {
@@ -92,18 +94,23 @@ const SAMPLE_RAW = [
 ];
 const sampleFeed = () => SAMPLE_RAW.map(card);
 
-// in-memory feed cache (ponytail: a Map + timestamp, not Redis)
+// in-memory feed cache keyed by filter (ponytail: a Map + timestamp, not Redis)
 const FEED_TTL = 20 * 60 * 1000;
-let feedCache = null;
-async function getFeed() {
-  if (feedCache && Date.now() - feedCache.at < FEED_TTL) return feedCache;
+const feedCache = new Map();
+async function getFeed(lang, topic) {
+  const key = `${lang || ''}|${topic || ''}`;
+  const hit = feedCache.get(key);
+  if (hit && Date.now() - hit.at < FEED_TTL) return hit;
   const since = new Date(Date.now() - 120 * 86400000).toISOString().slice(0, 10);
-  const q = encodeURIComponent(`created:>${since} stars:>25`);
-  const res = await gh(`/search/repositories?q=${q}&sort=stars&order=desc&per_page=30`, { token: APP_TOKEN });
+  let q = `created:>${since} stars:>25`;
+  if (lang) q += ` language:${lang}`;
+  if (topic) q += ` topic:${topic}`;
+  const res = await gh(`/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=30`, { token: APP_TOKEN });
   if (!res.ok) throw new Error(`github search ${res.status}`);
   const json = await res.json();
-  feedCache = { at: Date.now(), repos: (json.items || []).map(card), fallback: false };
-  return feedCache;
+  const entry = { at: Date.now(), repos: (json.items || []).map(card), fallback: false };
+  feedCache.set(key, entry);
+  return entry;
 }
 
 // Which of these repos has the user already starred? One call per repo, in parallel,
@@ -133,6 +140,7 @@ async function handle(req, res) {
     // --- static ---
     if (req.method === 'GET' && p === '/') return serveStatic(res, 'index.html', 'text/html; charset=utf-8');
     if (req.method === 'GET' && p === '/app.js') return serveStatic(res, 'app.js', 'text/javascript; charset=utf-8');
+    if (req.method === 'GET' && p === '/rank.js') return serveStatic(res, 'rank.js', 'text/javascript; charset=utf-8');
 
     // --- auth ---
     if (p === '/auth/login') {
@@ -152,8 +160,12 @@ async function handle(req, res) {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET, code, redirect_uri: `${BASE_URL}/auth/callback` }),
       });
-      const tok = await tokRes.json();
-      if (!tok.access_token) { res.writeHead(400); return res.end('OAuth exchange failed'); }
+      const tok = await tokRes.json().catch(() => ({}));
+      if (!tok.access_token) {
+        // surface GitHub's real reason instead of a generic message
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        return res.end(`OAuth exchange failed: ${tok.error_description || tok.error || 'no access_token returned'}`);
+      }
       setCookie(res, 'rs_session', encrypt(tok.access_token), 30 * 86400);
       setCookie(res, 'rs_state', '', 0);
       res.writeHead(302, { Location: '/' });
@@ -168,12 +180,36 @@ async function handle(req, res) {
     if (p === '/api/me') return sendJSON(res, 200, { loggedIn: !!sessionToken(req) });
 
     if (p === '/api/feed') {
+      const lang = url.searchParams.get('lang') || '';
+      const topic = url.searchParams.get('topic') || '';
+      if ((lang && !validQuery(lang)) || (topic && !validQuery(topic))) return sendJSON(res, 400, { error: 'bad_filter' });
       let feed;
-      try { feed = await getFeed(); }
+      try { feed = await getFeed(lang, topic); }
       catch (e) { feed = { repos: sampleFeed(), fallback: true }; }
       const token = sessionToken(req);
       const starred = token ? await starredSet(feed.repos.map((r) => r.full_name), token) : [];
       return sendJSON(res, 200, { repos: feed.repos, fallback: !!feed.fallback, loggedIn: !!token, starred });
+    }
+
+    // "Your Stack" (PRD §8): language breakdown of the user's real GitHub stars
+    if (p === '/api/stack') {
+      const token = sessionToken(req);
+      if (!token) return sendJSON(res, 401, { error: 'not_connected' });
+      const langs = {};
+      let total = 0, capped = false;
+      for (let page = 1; page <= 2; page++) { // cap at ~200 most-recent stars to stay cheap
+        const r = await gh(`/user/starred?per_page=100&page=${page}`, { token });
+        if (r.status === 401) { setCookie(res, 'rs_session', '', 0); return sendJSON(res, 401, { error: 'reauth' }); }
+        if (!r.ok) break;
+        const arr = await r.json();
+        if (!Array.isArray(arr) || !arr.length) break;
+        total += arr.length;
+        for (const repo of arr) if (repo.language) langs[repo.language] = (langs[repo.language] || 0) + 1;
+        if (arr.length < 100) break;
+        if (page === 2) capped = true;
+      }
+      const languages = Object.entries(langs).sort((a, b) => b[1] - a[1]);
+      return sendJSON(res, 200, { total, capped, languages });
     }
 
     if (p === '/api/readme') {
@@ -218,6 +254,18 @@ if (process.argv.includes('--selftest')) {
   const jar = parseCookies({ headers: { cookie: 'rs_session=abc; rs_state=xyz' } });
   assert.ok(jar.rs_session === 'abc' && jar.rs_state === 'xyz', 'cookie parse');
 
+  // ranking core (PRD §7) — pure, shared with the browser
+  const Rank = require('./public/rank.js');
+  const pool = [
+    { full_name: 'a/ts', language: 'TypeScript', topics: [] },
+    { full_name: 'b/rust', language: 'Rust', topics: ['cli'] },
+    { full_name: 'c/go', language: 'Go', topics: [] },
+  ];
+  assert.strictEqual(Rank.rankRepos(pool, {}, {})[0].full_name, 'a/ts', 'no history keeps trending order');
+  const rk = Rank.rankRepos(pool, { langWeight: { Rust: 2 } }, {});
+  assert.strictEqual(rk[0].language, 'Rust', 'starred language ranks first');
+  assert.strictEqual(rk.length, 3, 'ranking preserves every repo');
+
   // drive the real router with mock req/res — no socket (sandbox blocks listen)
   const mockRes = () => { let done; const p = new Promise((r) => (done = r)); const h = {};
     return { status: 0, body: '', done: p,
@@ -245,6 +293,10 @@ if (process.argv.includes('--selftest')) {
     assert.ok(r.status === 401 && JSON.parse(r.body).error === 'not_connected', 'star logged out -> 401');
     r = await route('PUT', '/api/star?repo=../../etc/passwd', cookie(t));
     assert.ok(r.status === 400 && JSON.parse(r.body).error === 'bad_repo', 'star bad repo -> 400');
+    r = await route('GET', '/api/stack');
+    assert.ok(r.status === 401, 'stack needs login');
+    r = await route('GET', '/api/feed?lang=' + encodeURIComponent('Rust; rm -rf'));
+    assert.ok(r.status === 400 && JSON.parse(r.body).error === 'bad_filter', 'feed rejects unsafe filter');
     r = await route('GET', '/auth/login');
     assert.ok(r.status === 500 && JSON.parse(r.body).error === 'oauth_not_configured', 'login needs client id');
     r = await route('GET', '/nope');
@@ -259,6 +311,13 @@ if (process.argv.includes('--selftest')) {
 // RS_SOCK lets it listen on a Unix socket (reverse-proxy deploys); default TCP port.
 const SOCK = process.env.RS_SOCK;
 if (SOCK && fs.existsSync(SOCK)) fs.unlinkSync(SOCK);
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`\nPort ${PORT} is already in use — another server is running there.`);
+    console.error(`Free it and retry:  lsof -ti:${PORT} | xargs kill\n`);
+  } else console.error('Server error:', e.message);
+  process.exit(1);
+});
 server.listen(SOCK || PORT, () => {
   console.log(`RepoScroll on ${SOCK || BASE_URL}`);
   if (!CLIENT_ID) console.log('  (set GITHUB_CLIENT_ID/SECRET to enable starring — see README)');

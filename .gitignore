@@ -1,2 +1,5 @@
+# Secrets: ignore every .env variant EXCEPT the committed template.
 .env
+.env.*
+!.env.example
 node_modules/
