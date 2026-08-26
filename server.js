@@ -5,6 +5,9 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+// Tests use an ephemeral in-memory DB so they never touch the real file.
+if (process.argv.includes('--selftest') && !process.env.RS_DB) process.env.RS_DB = ':memory:';
+const db = require('./db.js'); // built-in SQLite: users, submissions, votes (community data only)
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
@@ -46,13 +49,26 @@ function setCookie(res, name, value, maxAge) {
   const prev = res.getHeader('Set-Cookie');
   res.setHeader('Set-Cookie', prev ? [].concat(prev, parts.join('; ')) : parts.join('; '));
 }
-const sessionToken = (req) => decrypt(parseCookies(req).rs_session || '');
+// The session cookie holds an encrypted JSON blob { t, id, login, avatar, name }
+// so we know WHO the user is without hitting /user on every request. A legacy
+// cookie (a plain token string) is still honored as a token-only session.
+function sessionData(req) {
+  const raw = decrypt(parseCookies(req).rs_session || '');
+  if (!raw) return null;
+  if (raw[0] === '{') { try { const o = JSON.parse(raw); if (o && o.t) return o; } catch { /* fall through */ } }
+  return { t: raw };
+}
+const sessionToken = (req) => { const d = sessionData(req); return d ? d.t : null; };
+const sessionUser = (req) => {
+  const d = sessionData(req);
+  return d && d.id ? { id: d.id, login: d.login, avatar: d.avatar, name: d.name } : null;
+};
 
 // --- GitHub REST helper (global fetch, Node 18+) ---
-function gh(pathOrUrl, { method = 'GET', token } = {}) {
+function gh(pathOrUrl, { method = 'GET', token, accept } = {}) {
   const url = pathOrUrl.startsWith('http') ? pathOrUrl : `https://api.github.com${pathOrUrl}`;
   const headers = {
-    Accept: 'application/vnd.github+json',
+    Accept: accept || 'application/vnd.github+json',
     'User-Agent': 'RepoScroll',
     'X-GitHub-Api-Version': '2022-11-28',
   };
@@ -166,7 +182,19 @@ async function handle(req, res) {
         res.writeHead(400, { 'Content-Type': 'text/plain' });
         return res.end(`OAuth exchange failed: ${tok.error_description || tok.error || 'no access_token returned'}`);
       }
-      setCookie(res, 'rs_session', encrypt(tok.access_token), 30 * 86400);
+      // Identify the user once, at login: persist their profile and store an
+      // identity-bearing session so later requests know who they are.
+      let sess = { t: tok.access_token };
+      try {
+        const uRes = await gh('/user', { token: tok.access_token });
+        if (uRes.ok) {
+          const gu = await uRes.json();
+          db.upsertUser({ id: gu.id, login: gu.login, name: gu.name, avatar: gu.avatar_url,
+            bio: gu.bio, html_url: gu.html_url, followers: gu.followers, public_repos: gu.public_repos });
+          sess = { t: tok.access_token, id: gu.id, login: gu.login, avatar: gu.avatar_url, name: gu.name };
+        }
+      } catch { /* keep the token-only session if /user is unreachable */ }
+      setCookie(res, 'rs_session', encrypt(JSON.stringify(sess)), 30 * 86400);
       setCookie(res, 'rs_state', '', 0);
       res.writeHead(302, { Location: '/' });
       return res.end();
@@ -177,7 +205,86 @@ async function handle(req, res) {
     }
 
     // --- api ---
-    if (p === '/api/me') return sendJSON(res, 200, { loggedIn: !!sessionToken(req) });
+    if (p === '/api/me') return sendJSON(res, 200, { loggedIn: !!sessionToken(req), user: sessionUser(req) });
+
+    // the user's own PUBLIC repos, for the daily-push picker
+    if (p === '/api/my-repos') {
+      const token = sessionToken(req);
+      if (!token) return sendJSON(res, 401, { error: 'not_connected' });
+      const r = await gh('/user/repos?type=owner&sort=updated&per_page=100', { token });
+      if (r.status === 401) { setCookie(res, 'rs_session', '', 0); return sendJSON(res, 401, { error: 'reauth' }); }
+      if (!r.ok) return sendJSON(res, 502, { error: 'github', status: r.status });
+      const arr = await r.json();
+      const repos = (Array.isArray(arr) ? arr : [])
+        .filter((x) => !x.private) // a public feed only surfaces public repos
+        .map((x) => ({ full_name: x.full_name, name: x.name, description: x.description,
+          language: x.language, stars: x.stargazers_count, pushed_days: daysAgo(x.pushed_at) }));
+      const user = sessionUser(req);
+      return sendJSON(res, 200, { repos, pushedToday: user ? !!db.submittedToday(user.id) : false });
+    }
+
+    // push ONE repo you own into the shared feed (max 1/user/day, unique globally)
+    if (p === '/api/push' && req.method === 'POST') {
+      const token = sessionToken(req);
+      if (!token) return sendJSON(res, 401, { error: 'not_connected' });
+      const user = sessionUser(req);
+      if (!user) return sendJSON(res, 401, { error: 'reauth' }); // need identity to attribute the push
+      const repo = url.searchParams.get('repo') || '';
+      if (!validRepo(repo)) return sendJSON(res, 400, { error: 'bad_repo' });
+      if (db.submittedToday(user.id)) return sendJSON(res, 429, { error: 'already_pushed_today' }); // cheap check first
+      const r = await gh(`/repos/${repo}`, { token });
+      if (r.status === 401) { setCookie(res, 'rs_session', '', 0); return sendJSON(res, 401, { error: 'reauth' }); }
+      if (!r.ok) return sendJSON(res, 404, { error: 'repo_not_found' });
+      const gr = await r.json();
+      if (gr.private) return sendJSON(res, 403, { error: 'private_repo' });
+      if (!gr.owner || gr.owner.id !== user.id) return sendJSON(res, 403, { error: 'not_owner' });
+      const snap = card(gr);
+      const ins = db.insertSubmission({ userId: user.id, fullName: gr.full_name, card: snap });
+      if (!ins.ok) return sendJSON(res, ins.error === 'dup_repo' ? 409 : 429, { error: ins.error });
+      return sendJSON(res, 200, { ok: true, submissionId: ins.id, card: snap });
+    }
+
+    // toggle an upvote on a community submission
+    if (p === '/api/vote' && req.method === 'POST') {
+      const token = sessionToken(req);
+      if (!token) return sendJSON(res, 401, { error: 'not_connected' });
+      const user = sessionUser(req);
+      if (!user) return sendJSON(res, 401, { error: 'reauth' });
+      const repo = url.searchParams.get('repo') || '';
+      if (!validRepo(repo)) return sendJSON(res, 400, { error: 'bad_repo' });
+      const sub = db.submissionByName(repo);
+      if (!sub) return sendJSON(res, 404, { error: 'not_a_submission' });
+      return sendJSON(res, 200, { ok: true, ...db.toggleVote(sub.id, user.id) });
+    }
+
+    // a builder's public profile: live GitHub data + their pushes + reputation
+    if (p === '/api/profile') {
+      const token = sessionToken(req);
+      const me = sessionUser(req);
+      let login = url.searchParams.get('login') || '';
+      if (login && !/^[A-Za-z0-9-]{1,39}$/.test(login)) return sendJSON(res, 400, { error: 'bad_login' });
+      if (!login) { if (!me) return sendJSON(res, 401, { error: 'not_connected' }); login = me.login; }
+      const r = await gh(`/users/${login}`, { token: token || APP_TOKEN });
+      if (!r.ok) return sendJSON(res, r.status === 404 ? 404 : 502, { error: 'profile_unavailable' });
+      const gu = await r.json();
+      const local = db.getUser(gu.id); // null if they've never logged in here
+      return sendJSON(res, 200, {
+        isSelf: !!(me && me.id === gu.id),
+        onPlatform: !!local,
+        profile: { id: gu.id, login: gu.login, name: gu.name, avatar: gu.avatar_url, bio: gu.bio,
+          html_url: gu.html_url, followers: gu.followers, following: gu.following,
+          public_repos: gu.public_repos, company: gu.company, location: gu.location,
+          blog: gu.blog, created_at: gu.created_at },
+        reputation: db.reputation(gu.id),
+        pushedCount: db.pushedCount(gu.id),
+        submissions: db.submissionsByUser(gu.id, me ? me.id : 0),
+      });
+    }
+
+    // leaderboard: top submissions this week + top builders by reputation
+    if (p === '/api/leaderboard') {
+      return sendJSON(res, 200, { ...db.leaderboard({ sinceDays: 7, limit: 10 }), me: sessionUser(req) });
+    }
 
     if (p === '/api/feed') {
       const lang = url.searchParams.get('lang') || '';
@@ -187,8 +294,23 @@ async function handle(req, res) {
       try { feed = await getFeed(lang, topic); }
       catch (e) { feed = { repos: sampleFeed(), fallback: true }; }
       const token = sessionToken(req);
-      const starred = token ? await starredSet(feed.repos.map((r) => r.full_name), token) : [];
-      return sendJSON(res, 200, { repos: feed.repos, fallback: !!feed.fallback, loggedIn: !!token, starred });
+      const user = sessionUser(req);
+      // Community submissions lead the pool, then GitHub trending fills in.
+      // Dedupe by full_name (a submitted repo wins over its trending copy) and
+      // apply the active lang/topic filter to submissions too. Client-side
+      // rank.js then blends personal taste with the community signals below.
+      const lc = (s) => String(s || '').toLowerCase();
+      const passes = (r) => (!lang || lc(r.language) === lc(lang))
+        && (!topic || (r.topics || []).some((t) => lc(t) === lc(topic)));
+      const seen = new Set();
+      const merged = [];
+      for (const s of db.listSubmissions({ limit: 60, voterId: user ? user.id : 0 }))
+        if (passes(s) && !seen.has(s.full_name)) { seen.add(s.full_name); merged.push(s); }
+      for (const r of feed.repos)
+        if (!seen.has(r.full_name)) { seen.add(r.full_name); merged.push(r); }
+      const pool = merged.slice(0, 50); // bound the per-repo starred() calls below
+      const starred = token ? await starredSet(pool.map((r) => r.full_name), token) : [];
+      return sendJSON(res, 200, { repos: pool, fallback: !!feed.fallback, loggedIn: !!token, starred, me: user });
     }
 
     // "Your Stack" (PRD §8): language breakdown of the user's real GitHub stars
@@ -215,10 +337,12 @@ async function handle(req, res) {
     if (p === '/api/readme') {
       const repo = url.searchParams.get('repo') || '';
       if (!validRepo(repo)) return sendJSON(res, 400, { error: 'bad_repo' });
-      const r = await gh(`/repos/${repo}/readme`, { token: sessionToken(req) || APP_TOKEN });
+      // Ask GitHub to render the README to HTML (its own Markup pipeline, relative
+      // links resolved) instead of shipping a markdown parser to the browser.
+      const r = await gh(`/repos/${repo}/readme`, { token: sessionToken(req) || APP_TOKEN, accept: 'application/vnd.github.html+json' });
       if (!r.ok) return sendJSON(res, r.status, { error: 'readme_unavailable' });
-      const j = await r.json();
-      return sendJSON(res, 200, { text: Buffer.from(j.content, 'base64').toString('utf8') });
+      const html = await r.text();
+      return sendJSON(res, 200, { html });
     }
 
     if (p === '/api/star' && (req.method === 'PUT' || req.method === 'DELETE')) {
@@ -254,6 +378,15 @@ if (process.argv.includes('--selftest')) {
   const jar = parseCookies({ headers: { cookie: 'rs_session=abc; rs_state=xyz' } });
   assert.ok(jar.rs_session === 'abc' && jar.rs_state === 'xyz', 'cookie parse');
 
+  // identity session: encrypted JSON blob; legacy plain-token cookie still works
+  const jarFor = (v) => ({ headers: { cookie: 'rs_session=' + encodeURIComponent(encrypt(v)) } });
+  const idBlob = { t: 'gho_x', id: 42, login: 'ada', avatar: 'a.png', name: 'Ada' };
+  assert.strictEqual(sessionToken(jarFor(JSON.stringify(idBlob))), 'gho_x', 'sessionToken from JSON cookie');
+  assert.deepStrictEqual(sessionUser(jarFor(JSON.stringify(idBlob))),
+    { id: 42, login: 'ada', avatar: 'a.png', name: 'Ada' }, 'sessionUser from JSON cookie');
+  assert.strictEqual(sessionToken(jarFor('gho_legacy')), 'gho_legacy', 'legacy token cookie still yields a token');
+  assert.strictEqual(sessionUser(jarFor('gho_legacy')), null, 'legacy token cookie has no identity');
+
   // ranking core (PRD §7) — pure, shared with the browser
   const Rank = require('./public/rank.js');
   const pool = [
@@ -265,6 +398,24 @@ if (process.argv.includes('--selftest')) {
   const rk = Rank.rankRepos(pool, { langWeight: { Rust: 2 } }, {});
   assert.strictEqual(rk[0].language, 'Rust', 'starred language ranks first');
   assert.strictEqual(rk.length, 3, 'ranking preserves every repo');
+
+  // taste-first blend: personal taste is the dominant term...
+  const nowT = 1_000_000_000_000;
+  const blendPool = [
+    { full_name: 'x/plain', language: 'Go', topics: [] },
+    { full_name: 'x/love', language: 'Rust', topics: [] },
+  ];
+  assert.strictEqual(Rank.rankRepos(blendPool, { langWeight: { Rust: 2 } }, { now: nowT })[0].full_name,
+    'x/love', 'blend: preferred language leads');
+  assert.ok(Rank.finalScore({ language: 'Rust', topics: [] }, { langWeight: { Rust: 2 } }, nowT)
+    > Rank.finalScore({ language: 'Go', topics: [] }, {}, nowT), 'blend: taste raises the final score');
+  // ...but a fresh, upvoted submission beats a stale, voteless one of equal taste
+  const subPool = [
+    { full_name: 's/stale', submission: true, submittedAtMs: nowT - 6 * 86400000, votes: 0, topics: [] },
+    { full_name: 's/hot', submission: true, submittedAtMs: nowT - 3600000, votes: 40, topics: [] },
+  ];
+  assert.strictEqual(Rank.rankRepos(subPool, {}, { now: nowT })[0].full_name,
+    's/hot', 'blend: fresh high-vote submission ranks first');
 
   // drive the real router with mock req/res — no socket (sandbox blocks listen)
   const mockRes = () => { let done; const p = new Promise((r) => (done = r)); const h = {};
@@ -283,9 +434,9 @@ if (process.argv.includes('--selftest')) {
     let r = await route('GET', '/');
     assert.ok(r.status === 200 && r.body.includes('RepoScroll'), 'GET / serves the page');
     r = await route('GET', '/api/me');
-    assert.deepStrictEqual(JSON.parse(r.body), { loggedIn: false }, 'GET /api/me logged out');
+    assert.deepStrictEqual(JSON.parse(r.body), { loggedIn: false, user: null }, 'GET /api/me logged out');
     r = await route('GET', '/api/me', cookie(t));
-    assert.strictEqual(JSON.parse(r.body).loggedIn, true, 'GET /api/me with session -> loggedIn');
+    { const me = JSON.parse(r.body); assert.ok(me.loggedIn === true && me.user === null, 'legacy token cookie -> loggedIn, no identity'); }
     r = await route('GET', '/api/feed'); // network blocked -> fallback sample
     const feed = JSON.parse(r.body);
     assert.ok(r.status === 200 && feed.fallback === true && feed.repos.length === 3, 'feed falls back offline');
@@ -301,6 +452,82 @@ if (process.argv.includes('--selftest')) {
     assert.ok(r.status === 500 && JSON.parse(r.body).error === 'oauth_not_configured', 'login needs client id');
     r = await route('GET', '/nope');
     assert.strictEqual(r.status, 404, 'unknown route -> 404');
+
+    // ---- community: persistence layer (pure db.js, no network) ---------------
+    db.upsertUser({ id: 1, login: 'ada' });
+    db.upsertUser({ id: 2, login: 'lin' });
+    const snap = { full_name: 'ada/one', name: 'one', language: 'Rust', topics: [], stars: 10 };
+    assert.ok(db.insertSubmission({ userId: 1, fullName: 'ada/one', card: snap }).ok, 'first push accepted');
+    assert.strictEqual(db.insertSubmission({ userId: 1, fullName: 'ada/two', card: { ...snap, full_name: 'ada/two' } }).error,
+      'already_pushed_today', 'daily limit: 2nd push same day rejected');
+    assert.strictEqual(db.insertSubmission({ userId: 2, fullName: 'ada/one', card: snap }).error,
+      'dup_repo', 'global dedupe: repo already submitted');
+    const seeded = db.submissionByName('ada/one');
+    assert.deepStrictEqual(db.toggleVote(seeded.id, 2), { voted: true, votes: 1 }, 'vote adds');
+    assert.deepStrictEqual(db.toggleVote(seeded.id, 3), { voted: true, votes: 2 }, 'second voter counts');
+    assert.deepStrictEqual(db.toggleVote(seeded.id, 2), { voted: false, votes: 1 }, 'toggle off is idempotent');
+    assert.strictEqual(db.reputation(1), 1, 'reputation = upvotes received');
+    assert.strictEqual(db.pushedCount(1), 1, 'pushed count');
+    { const lb = db.leaderboard();
+      assert.ok(lb.topSubmissions[0].full_name === 'ada/one' && lb.topBuilders[0].login === 'ada', 'leaderboard shape'); }
+
+    // ---- community: routes (network stubbed in-process; DB is :memory:) -------
+    const realGh = gh;
+    const idCookie = (u) => ({ cookie: 'rs_session=' + encodeURIComponent(
+      encrypt(JSON.stringify({ t: 'tok', id: u.id, login: u.login, avatar: u.login + '.png', name: u.login }))) });
+    const ghReturns = (repo) => { gh = async () => ({ ok: true, status: 200, json: async () => repo, text: async () => '' }); };
+    db.upsertUser({ id: 500, login: 'router', avatar: 'r.png', name: 'Router' });
+    const router = { id: 500, login: 'router' };
+
+    // guards that never touch the network
+    r = await route('POST', '/api/push?repo=router/app');
+    assert.strictEqual(r.status, 401, 'push logged out -> 401');
+    r = await route('POST', '/api/push?repo=noslash', idCookie(router));
+    assert.ok(r.status === 400 && JSON.parse(r.body).error === 'bad_repo', 'push bad repo -> 400');
+    r = await route('POST', '/api/vote?repo=nobody/here', idCookie(router));
+    assert.ok(r.status === 404 && JSON.parse(r.body).error === 'not_a_submission', 'vote on non-submission -> 404');
+    r = await route('GET', '/api/profile?login=bad*login');
+    assert.strictEqual(r.status, 400, 'profile bad login -> 400');
+    r = await route('GET', '/api/leaderboard');
+    assert.ok(r.status === 200 && Array.isArray(JSON.parse(r.body).topBuilders), 'leaderboard -> 200 shape');
+
+    const iso = new Date(nowT).toISOString();
+    // ownership rejection: repo owned by a different github_id
+    ghReturns({ full_name: 'someone/repo', private: false, name: 'repo', owner: { id: 999, login: 'someone', avatar_url: '' },
+      description: '', language: 'C', stargazers_count: 1, forks_count: 0, pushed_at: iso, created_at: iso,
+      html_url: '', clone_url: '', topics: [] });
+    r = await route('POST', '/api/push?repo=someone/repo', idCookie(router));
+    assert.ok(r.status === 403 && JSON.parse(r.body).error === 'not_owner', 'push not-owner -> 403');
+
+    // private repo rejection (owned, but private)
+    ghReturns({ full_name: 'router/secret', private: true, name: 'secret', owner: { id: 500 } });
+    r = await route('POST', '/api/push?repo=router/secret', idCookie(router));
+    assert.ok(r.status === 403 && JSON.parse(r.body).error === 'private_repo', 'push private -> 403');
+
+    // successful push of an owned public repo
+    ghReturns({ full_name: 'router/app', private: false, name: 'app', owner: { id: 500, login: 'router', avatar_url: 'r.png' },
+      description: 'my app', language: 'TypeScript', stargazers_count: 12, forks_count: 1,
+      pushed_at: iso, created_at: new Date(nowT - 30 * 86400000).toISOString(),
+      html_url: 'https://github.com/router/app', clone_url: 'https://github.com/router/app.git', topics: ['web'] });
+    r = await route('POST', '/api/push?repo=router/app', idCookie(router));
+    assert.ok(r.status === 200 && JSON.parse(r.body).ok, 'push owned public repo -> 200');
+    assert.ok(db.submissionByName('router/app'), 'submission persisted');
+
+    // second push same day is blocked before the network call
+    r = await route('POST', '/api/push?repo=router/other', idCookie(router));
+    assert.ok(r.status === 429 && JSON.parse(r.body).error === 'already_pushed_today', 'second push same day -> 429');
+
+    // vote route toggles on the real submission (no network)
+    r = await route('POST', '/api/vote?repo=router/app', idCookie({ id: 1, login: 'ada' }));
+    { const v = JSON.parse(r.body); assert.ok(r.status === 200 && v.voted === true && v.votes === 1, 'vote route adds'); }
+    r = await route('POST', '/api/vote?repo=router/app', idCookie({ id: 1, login: 'ada' }));
+    { const v = JSON.parse(r.body); assert.ok(v.voted === false && v.votes === 0, 'vote route toggles off'); }
+
+    gh = realGh; // restore before the feed test (which exercises the real fallback)
+    r = await route('GET', '/api/feed'); // no cookie -> no starred() network call; submissions still merge
+    { const f2 = JSON.parse(r.body);
+      assert.ok(f2.repos.some((x) => x.full_name === 'router/app' && x.submission), 'feed merges the pushed repo as a community card'); }
+
     console.log('selftest passed');
     process.exit(0);
   })().catch((e) => { console.error('selftest FAILED:', e.message); process.exit(1); });

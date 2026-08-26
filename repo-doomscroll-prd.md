@@ -62,10 +62,23 @@ This is the feature that makes the product real, not a toy. The in-app star must
 - -2 topics user has skipped repeatedly
 - Wildcard injection: 1 unfamiliar-language repo every 5-6 cards to avoid echo chamber
 
+**Taste-first community blend (implemented):** each repo's final rank blends four
+normalized (0..1) terms with personal taste dominant —
+`0.55·taste + 0.20·votes + 0.15·freshness + 0.10·velocity`. Taste is the rule-based
+score above; the other three come from community signals (upvotes, how recently a
+repo was pushed, star velocity). Plain trending repos have zero community terms, so
+a feed with no submissions ranks exactly as the v1 rules. The blend runs
+client-side, so personal taste weights never leave the browser.
+
 ## 8. Gamification / Retention
 - Daily discovery streak counter
 - Weekly recap card: "You starred 12 repos this week, mostly Rust 🦀"
 - "Your Stack" profile — auto-built from real GitHub stars over time, shareable
+- **Daily push:** each builder can push **one repo they own** into the shared feed
+  per day; it appears with a "🚀 built by @you" badge, on their profile, and on the leaderboard
+- **Upvotes + leaderboard:** community upvotes on submissions drive a weekly
+  leaderboard (top repos + top builders) and each builder's **reputation** (Σ upvotes received)
+- **Builder levels:** reputation tiers (Newcomer → Legend) shown on the profile
 
 ## 9. Tech Stack
 - **Frontend:** Next.js, Tailwind, Framer Motion (swipe physics)
@@ -73,6 +86,13 @@ This is the feature that makes the product real, not a toy. The in-app star must
 - **Backend:** Next.js API routes / Node backend proxying all GitHub API calls
 - **Data:** Supabase — stores saved/skip history, streaks, cached trending pool (NOT star counts, those stay live from GitHub)
 - **Caching:** Redis or edge cache for trending pool refresh (every 15-30 min) to stay under GitHub API rate limits
+
+> **As built (ponytail edition):** zero-npm — Node stdlib `http` + vanilla JS/CSS
+> (no Next/Tailwind/Framer). Personal taste history stays client-side in
+> `localStorage` (no tracking). Community data (users, submissions, votes) persists
+> in Node 24's built-in `node:sqlite` (`db.js`) instead of Supabase; the trending
+> pool is cached in an in-memory `Map` instead of Redis; the session token +
+> identity live in an encrypted httpOnly cookie.
 
 ## 10. GitHub API Endpoints Used
 | Purpose | Endpoint |
@@ -84,6 +104,8 @@ This is the feature that makes the product real, not a toy. The in-app star must
 | Trending pool | GitHub Search API (`/search/repositories`, sorted by stars, filtered by date range) since there's no official trending endpoint |
 | Repo details | `GET /repos/{owner}/{repo}` |
 | README preview | `GET /repos/{owner}/{repo}/readme` |
+| Profile (self/other) | `GET /user`, `GET /users/{login}` |
+| Owned repos (push picker) | `GET /user/repos?type=owner` |
 
 ## 11. Success Metrics
 - Daily active swipers
@@ -95,4 +117,5 @@ This is the feature that makes the product real, not a toy. The in-app star must
 **Phase 1 (MVP):** Swipeable feed, GitHub trending pool, real star/unstar via OAuth, save/skip
 **Phase 2:** Personalized ranking weights, weekly recap, streaks, "Your Stack" profile
 **Phase 3:** Topic-based filtering/onboarding, wildcard tuning, share cards
+**Phase 4 (community platform):** GitHub-connected profiles + reputation/levels, one-owned-repo-per-day push into the feed, upvotes + weekly leaderboard, taste-first ranking blend, server-side persistence (`node:sqlite`)
 **Later:** Sponsored/promoted repo slots, richer README rendering, team/org discovery mode

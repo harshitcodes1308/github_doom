@@ -3,3 +3,6 @@
 .env.*
 !.env.example
 node_modules/
+
+# Local SQLite store (community data). The * also covers WAL/SHM sidecar files.
+reposcroll.db*

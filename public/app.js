@@ -14,6 +14,7 @@ const ICON = {
   bookmark: '<svg viewBox="0 0 24 24"><path d="M6 3.5h12v17l-6-4-6 4z"/></svg>',
   book: '<svg viewBox="0 0 24 24"><path d="M4.5 5.2C4.5 4 5.5 3.2 6.8 3.2H19v14.4H6.8c-1.3 0-2.3.8-2.3 2z"/><path d="M4.5 19.6V5.2"/></svg>',
   share: '<svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.3"/><circle cx="18" cy="6" r="2.3"/><circle cx="18" cy="18" r="2.3"/><path d="M8 11l8-4M8 13l8 4"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 5l7 9H5z"/></svg>',
   open: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></svg>' };
 const ONBOARD_LANGS = ['TypeScript', 'Python', 'Rust', 'Go', 'JavaScript', 'Swift', 'Kotlin', 'C++', 'Ruby', 'Zig', 'Elixir', 'Java'];
 const ONBOARD_TOPICS = ['ai', 'cli', 'web', 'devtools', 'game', 'security', 'data', 'mobile'];
@@ -22,11 +23,12 @@ const FILTER_LANGS = ['', 'TypeScript', 'Python', 'Rust', 'Go', 'JavaScript', 'S
 // ---- refs ----
 const $ = (id) => document.getElementById(id);
 const feed = $('feed'), scrim = $('scrim'), sheetContent = $('sheetContent'), onboard = $('onboard');
-const authBtn = $('authBtn'), savedBtn = $('savedBtn'), savedN = $('savedN'), stackBtn = $('stackBtn');
+const authBtn = $('authBtn'), savedBtn = $('savedBtn'), savedN = $('savedN');
 const filterBtn = $('filterBtn'), streakChip = $('streakChip'), streakN = $('streakN'), toastEl = $('toast');
+const pushBtn = $('pushBtn'), leaderBtn = $('leaderBtn');
 
 // ---- state ----
-let loggedIn = false, repos = [], repoByName = new Map(), io = null, reduced = false;
+let loggedIn = false, me = null, repos = [], repoByName = new Map(), io = null, reduced = false;
 let filter = { lang: '', topic: '' };
 const saved = new Set(getJSON('rs_saved', []));
 const acted = new Set(), skipCounted = new Set(); // per session: don't count acted-on cards as skips
@@ -86,10 +88,14 @@ const railBtn = (act, svg, label, on) => `<button class="railbtn ${act}${on ? ' 
 function cardHTML(r, i, starred) {
   const active = r.pushed_days <= 0 ? 'today' : `${r.pushed_days}d`;
   const hot = r.stars_per_week >= 100;
+  const sub = r.submission && r.submittedBy;
+  const badge = sub ? `<button class="builtby" data-builder="${esc(r.submittedBy.login)}" title="See @${esc(r.submittedBy.login)}'s profile">${r.submittedBy.avatar ? `<img src="${esc(r.submittedBy.avatar)}" alt="" onerror="this.remove()">` : ''}🚀 built by <b>@${esc(r.submittedBy.login)}</b></button>` : '';
+  const upvote = sub ? `<button class="railbtn up${r.voted ? ' on' : ''}" data-act="up" aria-label="Upvote"><span class="ic">${ICON.up}</span><span class="cnt">${fmt(r.votes || 0)}</span></button>` : '';
   return `<section class="card" data-repo="${esc(r.full_name)}" data-clone="${esc(r.clone_url)}" style="--lc:${langColor(r.language)}">
     <div class="bg"></div><div class="grain"></div>
     <div class="content">
-      <div class="eyebrow"><span class="rank">#${i + 1}</span><span>/</span><span>discover</span>${hot ? '<span>/</span><span class="heat">🔥 rising</span>' : ''}</div>
+      <div class="eyebrow"><span class="rank">#${i + 1}</span><span>/</span><span>${sub ? 'community' : 'discover'}</span>${hot ? '<span>/</span><span class="heat">🔥 rising</span>' : ''}</div>
+      ${badge}
       <div class="head">
         ${r.avatar ? `<img src="${esc(r.avatar)}" alt="" onerror="this.remove()">` : ''}
         <span class="owner">${esc(r.owner)}/</span>
@@ -106,6 +112,7 @@ function cardHTML(r, i, starred) {
       </div>
     </div>
     <div class="rail">
+      ${upvote}
       ${railBtn('star', ICON.star, 'Star', starred)}
       ${railBtn('save', ICON.bookmark, 'Save', saved.has(r.full_name))}
       ${railBtn('readme', ICON.book, 'Readme', false)}
@@ -124,7 +131,7 @@ async function loadFeed() {
     feed.innerHTML = `<section class="card"><div class="content"><h2 class="repo">Nothing here</h2><p class="desc">No repos matched. Try clearing filters, or check the server / GitHub token.</p></div></section>`;
     return;
   }
-  loggedIn = data.loggedIn; syncAuth();
+  loggedIn = data.loggedIn; if (data.me) me = data.me; syncAuth();
   const starred = new Set(data.starred || []);
   repos = window.Rank.rankRepos(data.repos, hist(), { wildcardEvery: settings().wildcardEvery });
   repoByName = new Map(repos.map((r) => [r.full_name, r]));
@@ -170,14 +177,32 @@ function toggleSave(r, btn) {
 }
 const shareRepo = (r) => shareText(`${r.full_name} — ${r.description || 'worth a look'}\n${r.url}\n\nfound via RepoScroll`);
 
+// upvote a community submission (optimistic, reconciled with the server count)
+async function toggleVote(r, btn) {
+  if (!loggedIn) { toast('Connect GitHub to upvote'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
+  const cntEl = btn.querySelector('.cnt');
+  const wasOn = btn.classList.contains('on');
+  btn.classList.toggle('on');
+  if (cntEl) cntEl.textContent = fmt(Math.max(0, (r.votes || 0) + (wasOn ? -1 : 1)));
+  if (!wasOn) burstAt(btn);
+  const res = await fetch(`/api/vote?repo=${encodeURIComponent(r.full_name)}`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) { r.votes = data.votes; r.voted = data.voted; btn.classList.toggle('on', !!data.voted); if (cntEl) cntEl.textContent = fmt(data.votes); return; }
+  btn.classList.toggle('on', wasOn); if (cntEl) cntEl.textContent = fmt(r.votes || 0); // revert
+  if (data.error === 'not_connected' || data.error === 'reauth') { toast('Reconnect GitHub to upvote.', true); setTimeout(() => (location.href = '/auth/login'), 900); }
+  else toast('Could not record your vote.', true);
+}
+
 feed.addEventListener('click', (e) => {
+  const builder = e.target.closest('[data-builder]');
+  if (builder) return openProfile(builder.dataset.builder);
   const topic = e.target.closest('[data-topic]');
   if (topic) return applyTopic(topic.dataset.topic);
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const r = repoByName.get(b.closest('.card').dataset.repo);
   if (!r) return;
-  ({ star: () => toggleStar(r, b), save: () => toggleSave(r, b), readme: () => openReadme(r.full_name), share: () => shareRepo(r) }[b.dataset.act]?.());
+  ({ star: () => toggleStar(r, b), save: () => toggleSave(r, b), readme: () => openReadme(r.full_name), share: () => shareRepo(r), up: () => toggleVote(r, b) }[b.dataset.act]?.());
 });
 feed.addEventListener('dblclick', (e) => {
   const card = e.target.closest('.card');
@@ -193,12 +218,41 @@ const closeSheet = () => scrim.classList.remove('open');
 scrim.addEventListener('click', (e) => { if (e.target === scrim || e.target.id === 'sheetClose') closeSheet(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
 
+// GitHub renders the README to HTML but keeps in-repo links/images RELATIVE.
+// Resolve them against the repo (HEAD = default branch) so logos, architecture
+// diagrams (often a <picture> with a dark-mode srcset), and doc links resolve.
+function absolutizeReadme(root, repo) {
+  const rawBase = `https://raw.githubusercontent.com/${repo}/HEAD/`;   // images -> raw host
+  const blobBase = `https://github.com/${repo}/blob/HEAD/`;           // links  -> repo view
+  const fix = (val, base) => {
+    if (!val || /^(#|mailto:|tel:|data:|[a-z][a-z0-9+.-]*:|\/\/)/i.test(val)) return val; // absolute / in-page → leave
+    try { return new URL(val.replace(/^\//, ''), base).href; } catch { return val; }       // "/x" is repo-root-relative
+  };
+  const fixSrcset = (val, base) => val.split(',').map((part) => {
+    const seg = part.trim().split(/\s+/); seg[0] = fix(seg[0], base); return seg.join(' ');
+  }).join(', ');
+  root.querySelectorAll('img[src]').forEach((img) => { img.setAttribute('src', fix(img.getAttribute('src'), rawBase)); img.loading = 'lazy'; });
+  root.querySelectorAll('img[srcset], source[srcset]').forEach((el) => el.setAttribute('srcset', fixSrcset(el.getAttribute('srcset'), rawBase)));
+  root.querySelectorAll('a[href]').forEach((a) => {
+    const href = a.getAttribute('href') || '';
+    if (href.startsWith('#')) return;                    // in-page anchor stays in the sheet
+    a.setAttribute('href', fix(href, blobBase));
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+  });
+}
+
 async function openReadme(repo) {
   openSheet(`<h3>${esc(repo.split('/')[1])}</h3><div class="sub">${esc(repo)} · readme</div><p class="empty">Loading…</p>`);
   const res = await fetch(`/api/readme?repo=${encodeURIComponent(repo)}`);
-  const pre = document.createElement('pre');
-  pre.textContent = res.ok ? (await res.json()).text : 'README unavailable for this repo.';
-  const body = sheetContent.querySelector('p'); if (body) body.replaceWith(pre);
+  const body = sheetContent.querySelector('p');
+  if (!body) return;
+  if (!res.ok) { body.textContent = 'README unavailable for this repo.'; return; }
+  // GitHub returns sanitized HTML (scripts/handlers stripped) — safe to inject.
+  const md = document.createElement('div');
+  md.className = 'markdown-body';
+  md.innerHTML = (await res.json()).html || '';
+  absolutizeReadme(md, repo);
+  body.replaceWith(md);
 }
 
 function openSaved() {
@@ -210,23 +264,138 @@ function openSaved() {
 }
 sheetContent.addEventListener('click', (e) => {
   const un = e.target.closest('[data-unsave]');
-  if (un) { saved.delete(un.dataset.unsave); persistSaved(); openSaved(); }
+  if (un) { saved.delete(un.dataset.unsave); persistSaved(); openSaved(); return; }
+  const push = e.target.closest('[data-push]');
+  if (push) return pushRepo(push.dataset.push, push);
+  const builder = e.target.closest('[data-builder]');
+  if (builder) return openProfile(builder.dataset.builder);
+  if (e.target.closest('[data-open-leader]')) return openLeaderboard();
+  if (e.target.closest('[data-logout]')) { fetch('/auth/logout', { method: 'POST' }).then(() => location.reload()); }
 });
 
-// "Your Stack" (PRD §8) — from real GitHub stars
-async function openStack() {
-  if (!loggedIn) { toast('Connect GitHub to build your stack'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
-  openSheet('<h3>Your Stack</h3><div class="sub">reading your starred repos…</div>');
+// "Your Stack" (PRD §8) — language breakdown from real GitHub stars, folded into
+// the profile (self only; reading another user's stars needs their token).
+async function loadStackInto(el) {
+  if (!el) return;
   const d = await fetch('/api/stack').then((r) => r.json()).catch(() => null);
-  if (!d || d.error) return setSheet('<h3>Your Stack</h3><p class="empty">Couldn\'t load your stars — try reconnecting GitHub.</p>');
-  const top = d.languages.slice(0, 8), max = top[0] ? top[0][1] : 1, topLang = top[0] ? top[0][0] : '—';
-  const bars = top.map(([lang, n]) =>
-    `<div class="bar-row"><div class="top"><span>${esc(lang)}</span><span>${n}</span></div><div class="track"><div class="fill" style="width:${Math.round((n / max) * 100)}%;--bc:${langColor(lang)}"></div></div></div>`).join('');
-  setSheet(`<h3>Your Stack</h3><div class="sub">${d.capped ? 'from your most recent 200 stars' : 'from all your stars'}</div>
-    <div class="stat-hero"><span class="big">${d.total}</span><span class="cap">repos starred · mostly ${esc(topLang)}</span></div>
-    ${bars || '<p class="empty">No languages yet — go star some repos.</p>'}
-    <button class="btn-primary" id="shareStack" style="margin-top:20px">Share my stack</button>`);
-  $('shareStack')?.addEventListener('click', () => shareStackImage(d));
+  if (!d || d.error || !d.languages || !d.languages.length) return; // silently skip on failure
+  const top = d.languages.slice(0, 6), max = top[0][1];
+  el.innerHTML = `<div class="pf-section">Your stack · ${d.total} stars${d.capped ? ' (recent 200)' : ''}</div>` +
+    top.map(([lang, n]) => `<div class="bar-row"><div class="top"><span>${esc(lang)}</span><span>${n}</span></div>
+      <div class="track"><div class="fill" style="width:${Math.round((n / max) * 100)}%;--bc:${langColor(lang)}"></div></div></div>`).join('');
+}
+
+// ---- daily push (share one repo you own into the shared feed) ----
+function untilUtcMidnight() {
+  const now = new Date();
+  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  const ms = next - now, h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+const pushDoneHTML = () => `<h3>Pushed for today ✓</h3>
+  <div class="push-done"><div class="big">🚀</div>
+    <div class="cap">Your repo is live in the feed.<br>Next push unlocks in <b>${untilUtcMidnight()}</b>.</div></div>
+  <button class="btn-ghost" data-open-leader style="margin-top:18px">See the leaderboard →</button>`;
+
+async function openPush() {
+  if (!loggedIn) { toast('Connect GitHub to push a repo'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
+  openSheet('<h3>Push a repo</h3><div class="sub">share one repo you built · 1 per day</div><p class="empty">Loading your repos…</p>');
+  const d = await fetch('/api/my-repos').then((r) => r.json()).catch(() => null);
+  if (!d || d.error) return setSheet('<h3>Push a repo</h3><p class="empty">Couldn\'t load your repos — try reconnecting GitHub.</p>');
+  if (d.pushedToday) return setSheet(pushDoneHTML());
+  const list = (d.repos || []);
+  if (!list.length) return setSheet('<h3>Push a repo</h3><p class="empty">No public repos on your account to push yet.</p>');
+  const items = list.map((r) => `<button class="pick" data-push="${esc(r.full_name)}">
+      <span class="dot" style="background:${langColor(r.language)}"></span>
+      <span class="nm"><b>${esc(r.name)}</b><span>${r.description ? esc(r.description) : (r.language ? esc(r.language) : 'No description')}</span></span>
+      <span class="st">★ ${fmt(r.stars)}</span><span class="go">＋</span></button>`).join('');
+  setSheet(`<h3>Push a repo</h3><div class="sub">pick one you built — it goes live in everyone's feed (1/day)</div>${items}`);
+}
+
+async function pushRepo(fullName, btn) {
+  const go = btn && btn.querySelector('.go');
+  if (btn) { btn.disabled = true; if (go) go.textContent = '…'; }
+  const res = await fetch(`/api/push?repo=${encodeURIComponent(fullName)}`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) { closeSheet(); toast(`🚀 ${fullName.split('/')[1]} is live in the feed!`); loadFeed(); return; }
+  const msg = {
+    already_pushed_today: 'You already pushed today — come back tomorrow.',
+    dup_repo: 'That repo is already in the feed.',
+    not_owner: 'You can only push repos you own.',
+    private_repo: 'Only public repos can be pushed.',
+    repo_not_found: 'Could not find that repo on GitHub.',
+    not_connected: 'Connect GitHub to push.', reauth: 'Reconnect GitHub to push.',
+  }[data.error] || 'Could not push that repo.';
+  toast(msg, true);
+  if (data.error === 'already_pushed_today') setSheet(pushDoneHTML());
+  else if (btn) { btn.disabled = false; if (go) go.textContent = '＋'; }
+}
+
+// ---- profile (GitHub-connected hub: identity, reputation, stack, pushes) ----
+function levelFor(rep) {
+  const tiers = [[0, 'Newcomer', '🌱'], [10, 'Contributor', '🔧'], [50, 'Builder', '⚙️'],
+    [200, 'Maker', '🛠️'], [1000, 'Luminary', '✨'], [5000, 'Legend', '👑']];
+  let cur = tiers[0];
+  for (const tItem of tiers) if (rep >= tItem[0]) cur = tItem;
+  const nxt = tiers[tiers.indexOf(cur) + 1];
+  return { name: cur[1], emoji: cur[2], next: nxt ? `${fmt(nxt[0] - rep)} to ${nxt[1]}` : 'max level' };
+}
+
+async function openProfile(login) {
+  if (!login && !loggedIn) { toast('Connect GitHub to see your profile'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
+  openSheet(`<h3>${login ? '@' + esc(login) : 'Your profile'}</h3><div class="sub">loading…</div>`);
+  const d = await fetch('/api/profile' + (login ? '?login=' + encodeURIComponent(login) : '')).then((r) => r.json()).catch(() => null);
+  if (!d || d.error) return setSheet('<h3>Profile</h3><p class="empty">Couldn\'t load this profile.</p>');
+  const p = d.profile, lv = levelFor(d.reputation), streak = getJSON('rs_streak', { count: 0 }).count || 0;
+  const meta = [
+    `<span><b>${fmt(p.followers)}</b> followers</span>`,
+    `<span><b>${fmt(p.public_repos)}</b> repos</span>`,
+    p.location ? `<span>📍 ${esc(p.location)}</span>` : '',
+    p.company ? `<span>${esc(p.company)}</span>` : '',
+  ].filter(Boolean).join('');
+  const tiles = (d.isSelf
+    ? [['gold', d.pushedCount, 'pushed'], ['gold', d.reputation, 'upvotes'], ['', streak, 'day streak'], ['', saved.size, 'saved']]
+    : [['gold', d.pushedCount, 'pushed'], ['gold', d.reputation, 'upvotes'], ['', p.followers, 'followers'], ['', p.public_repos, 'repos']]
+  ).map(([c, v, l]) => `<div class="tile ${c}"><div class="v">${fmt(v)}</div><div class="l">${l}</div></div>`).join('');
+  const pushed = d.submissions || [];
+  const pushedHTML = pushed.length ? pushed.map((s, i) => `<div class="sub-item"><span class="rk">${i + 1}</span>
+      <span class="nm"><a class="fn" href="https://github.com/${esc(s.full_name)}" target="_blank" rel="noopener">${esc(s.full_name)}</a>
+      <span class="ds">${s.description ? esc(s.description) : (s.language || 'repo')}</span></span>
+      <span class="vt">▲ ${fmt(s.votes)}</span></div>`).join('')
+    : `<p class="empty">${d.isSelf ? "You haven't pushed a repo yet — tap ＋ to share one." : 'No repos pushed yet.'}</p>`;
+  setSheet(`<div class="pf-hero">
+      ${p.avatar ? `<img class="av" src="${esc(p.avatar)}" alt="" onerror="this.remove()">` : ''}
+      <div class="pf-id"><div class="pf-name">${esc(p.name || p.login)}</div><div class="pf-login">@${esc(p.login)}</div>
+        <a class="pf-gh" href="${esc(p.html_url)}" target="_blank" rel="noopener">⚡ Connected via GitHub</a></div></div>
+    ${p.bio ? `<p class="pf-bio">${esc(p.bio)}</p>` : ''}
+    <div class="pf-meta">${meta}</div>
+    <div class="pf-level"><span class="lv">${lv.emoji} ${esc(lv.name)}</span><span class="rep">${fmt(d.reputation)} upvotes earned<br>${lv.next}</span></div>
+    <div class="tiles">${tiles}</div>
+    <div id="pfStack"></div>
+    <div class="pf-section">Pushed${pushed.length ? ' · ' + pushed.length : ''}</div>${pushedHTML}
+    <div class="pf-actions">
+      ${d.isSelf ? '<button class="btn-primary" data-open-push>Push a repo</button>' : ''}
+      <button class="${d.isSelf ? 'btn-ghost' : 'btn-primary'}" id="shareProfile">Share</button>
+      ${d.isSelf ? '<button class="btn-ghost" data-logout>Log out</button>' : ''}</div>`);
+  if (d.isSelf) loadStackInto($('pfStack'));
+  $('shareProfile')?.addEventListener('click', () => shareProfileImage(p, d, lv));
+}
+
+async function openLeaderboard() {
+  openSheet('<h3>Leaderboard</h3><div class="sub">loading…</div>');
+  const d = await fetch('/api/leaderboard').then((r) => r.json()).catch(() => null);
+  if (!d || d.error) return setSheet('<h3>Leaderboard</h3><p class="empty">Couldn\'t load the leaderboard.</p>');
+  const row = (rank, avatar, a, b, vt, login) => `<button class="lb-row" data-builder="${esc(login)}">
+      <span class="rk ${rank <= 3 ? 'top' : ''}">${rank}</span>
+      ${avatar ? `<img src="${esc(avatar)}" alt="" onerror="this.remove()">` : ''}
+      <span class="nm"><span class="a">${a}</span><span class="b">${b}</span></span><span class="vt">${vt}</span></button>`;
+  const subs = (d.topSubmissions || []).map((s, i) => row(i + 1, s.submittedBy.avatar, esc(s.full_name), `by @${esc(s.submittedBy.login)}${s.language ? ' · ' + esc(s.language) : ''}`, `▲ ${fmt(s.votes)}`, s.submittedBy.login)).join('')
+    || '<p class="empty">No repos pushed yet — be the first with ＋.</p>';
+  const builders = (d.topBuilders || []).map((b, i) => row(i + 1, b.avatar, '@' + esc(b.login), `${fmt(b.pushed)} pushed`, `${fmt(b.reputation)} ▲`, b.login)).join('')
+    || '<p class="empty">No builders yet.</p>';
+  setSheet(`<h3>Leaderboard</h3><div class="sub">the community's best</div>
+    <div class="pf-section">🔥 Top repos · this week</div>${subs}
+    <div class="pf-section">🏆 Top builders</div>${builders}`);
 }
 
 // weekly recap + streak (PRD §8)
@@ -302,24 +471,28 @@ async function shareText(text) {
   if (navigator.share) { try { await navigator.share({ text }); return; } catch { /* cancelled */ } }
   try { await navigator.clipboard.writeText(text); toast('Copied to clipboard'); } catch { toast('Sharing not available here', true); }
 }
-function shareStackImage(d) {
+// Shareable profile card. GitHub avatars aren't CORS-enabled, so we draw text
+// only (drawing the avatar would taint the canvas and break toBlob()).
+function shareProfileImage(p, d, lv) {
   const cv = document.createElement('canvas'); cv.width = 1080; cv.height = 1080;
   const g = cv.getContext('2d');
   g.fillStyle = '#0d0b14'; g.fillRect(0, 0, 1080, 1080);
-  g.fillStyle = '#ffc63d'; g.font = '700 66px "Clash Display", sans-serif'; g.fillText('My Stack', 80, 150);
-  g.fillStyle = '#928da8'; g.font = '28px "JetBrains Mono", monospace'; g.fillText('via RepoScroll', 82, 196);
-  g.fillStyle = '#f6f5fb'; g.font = '700 130px "Clash Display", sans-serif'; g.fillText(String(d.total), 80, 360);
-  g.fillStyle = '#928da8'; g.font = '30px "JetBrains Mono", monospace'; g.fillText('repos starred', 84, 405);
-  const top = d.languages.slice(0, 6), max = top[0] ? top[0][1] : 1; let y = 500;
-  for (const [lang, n] of top) {
-    g.fillStyle = langColor(lang); g.fillRect(80, y, Math.max(70, Math.round((n / max) * 780)), 46);
-    g.fillStyle = '#f6f5fb'; g.font = '500 30px "JetBrains Mono", monospace'; g.fillText(`${lang}  ${n}`, 92, y + 33);
-    y += 78;
+  g.fillStyle = '#ffc63d'; g.font = '700 40px "JetBrains Mono", monospace'; g.fillText('RepoScroll', 80, 140);
+  g.fillStyle = '#f6f5fb'; g.font = '700 84px "Clash Display", sans-serif'; g.fillText((p.name || p.login).slice(0, 18), 80, 320);
+  g.fillStyle = '#928da8'; g.font = '34px "JetBrains Mono", monospace'; g.fillText('@' + p.login, 82, 375);
+  g.fillStyle = '#ffc63d'; g.font = '700 46px "Clash Display", sans-serif'; g.fillText(`${lv.emoji} ${lv.name}`, 80, 480);
+  const stats = [[d.pushedCount, 'pushed'], [d.reputation, 'upvotes'], [p.followers, 'followers']];
+  let x = 80;
+  for (const [v, l] of stats) {
+    g.fillStyle = '#f6f5fb'; g.font = '700 96px "Clash Display", sans-serif'; g.fillText(String(v), x, 680);
+    g.fillStyle = '#928da8'; g.font = '28px "JetBrains Mono", monospace'; g.fillText(l, x, 725);
+    x += 330;
   }
+  g.fillStyle = '#928da8'; g.font = '30px "JetBrains Mono", monospace'; g.fillText('find & share repos · reposcroll', 80, 1000);
   cv.toBlob(async (blob) => {
-    const file = new File([blob], 'reposcroll-stack.png', { type: 'image/png' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], text: 'My open-source stack' }); return; } catch { /* cancelled */ } }
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'reposcroll-stack.png'; a.click(); toast('Stack image downloaded');
+    const file = new File([blob], 'reposcroll-profile.png', { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], text: `My RepoScroll profile — ${lv.name}` }); return; } catch { /* cancelled */ } }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'reposcroll-profile.png'; a.click(); toast('Profile image downloaded');
   });
 }
 
@@ -341,13 +514,22 @@ function burstAt(el) {
 }
 
 // ---- auth ----
-function syncAuth() { authBtn.textContent = loggedIn ? '✓ Connected' : 'Connect'; authBtn.classList.toggle('gold', loggedIn); }
-authBtn.addEventListener('click', async () => {
+function syncAuth() {
+  if (loggedIn && me && me.avatar) {
+    authBtn.className = 'chip gold avatar'; authBtn.title = 'Your profile';
+    authBtn.innerHTML = `<img class="av" src="${esc(me.avatar)}" alt="you">`;
+  } else {
+    authBtn.className = loggedIn ? 'chip gold' : 'chip'; authBtn.title = loggedIn ? 'Your profile' : 'Connect GitHub';
+    authBtn.textContent = loggedIn ? '✓ Connected' : 'Connect';
+  }
+}
+authBtn.addEventListener('click', () => {
   if (!loggedIn) return void (location.href = '/auth/login');
-  await fetch('/auth/logout', { method: 'POST' }); location.reload();
+  openProfile(); // your own profile (logout lives inside it)
 });
 savedBtn.addEventListener('click', openSaved);
-stackBtn.addEventListener('click', openStack);
+pushBtn.addEventListener('click', openPush);
+leaderBtn.addEventListener('click', openLeaderboard);
 filterBtn.addEventListener('click', openFilter);
 streakChip.addEventListener('click', openRecap);
 
@@ -357,7 +539,7 @@ streakChip.addEventListener('click', openRecap);
   persistSaved();
   const streak = updateStreak();
   if (streak > 0) { streakChip.hidden = false; streakN.textContent = streak; }
-  const me = await fetch('/api/me').then((r) => r.json()).catch(() => ({ loggedIn: false }));
-  loggedIn = me.loggedIn; syncAuth();
+  const meResp = await fetch('/api/me').then((r) => r.json()).catch(() => ({ loggedIn: false }));
+  loggedIn = meResp.loggedIn; me = meResp.user || null; syncAuth();
   if (!maybeOnboard()) loadFeed();
 })();
