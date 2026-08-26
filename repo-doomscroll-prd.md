@@ -62,13 +62,14 @@ This is the feature that makes the product real, not a toy. The in-app star must
 - -2 topics user has skipped repeatedly
 - Wildcard injection: 1 unfamiliar-language repo every 5-6 cards to avoid echo chamber
 
-**Taste-first community blend (implemented):** each repo's final rank blends four
+**Taste-first community blend (implemented):** each repo's final rank blends three
 normalized (0..1) terms with personal taste dominant —
-`0.55·taste + 0.20·votes + 0.15·freshness + 0.10·velocity`. Taste is the rule-based
-score above; the other three come from community signals (upvotes, how recently a
-repo was pushed, star velocity). Plain trending repos have zero community terms, so
-a feed with no submissions ranks exactly as the v1 rules. The blend runs
-client-side, so personal taste weights never leave the browser.
+`0.55·taste + 0.35·hot + 0.10·velocity`. Taste is the rule-based score above;
+**hot** is an HN-style score `votes / (ageHours + 2)^1.5` that fuses community
+upvotes with recency; velocity is a star-velocity proxy. Plain trending repos and
+voteless pushes have a zero hot term, so a feed with no hot submissions ranks
+exactly as the v1 rules. The blend runs client-side, so personal taste weights
+never leave the browser.
 
 ## 8. Gamification / Retention
 - Daily discovery streak counter
@@ -79,6 +80,13 @@ client-side, so personal taste weights never leave the browser.
 - **Upvotes + leaderboard:** community upvotes on submissions drive a weekly
   leaderboard (top repos + top builders) and each builder's **reputation** (Σ upvotes received)
 - **Builder levels:** reputation tiers (Newcomer → Legend) shown on the profile
+- **Follows + Following feed:** follow builders (platform follower/following counts
+  on the profile); a **For you / Following** control switches the feed to only
+  pushes from builders you follow
+- **Notifications:** a bell (with unread badge) surfaces upvotes on your pushes and
+  new followers
+- **Explore / discovery:** browse community pushes by topic/language sorted
+  hot/new/top, and search builders by name — folded into the Explore sheet
 
 ## 9. Tech Stack
 - **Frontend:** Next.js, Tailwind, Framer Motion (swipe physics)
@@ -89,10 +97,13 @@ client-side, so personal taste weights never leave the browser.
 
 > **As built (ponytail edition):** zero-npm — Node stdlib `http` + vanilla JS/CSS
 > (no Next/Tailwind/Framer). Personal taste history stays client-side in
-> `localStorage` (no tracking). Community data (users, submissions, votes) persists
-> in Node 24's built-in `node:sqlite` (`db.js`) instead of Supabase; the trending
-> pool is cached in an in-memory `Map` instead of Redis; the session token +
-> identity live in an encrypted httpOnly cookie.
+> `localStorage` (no tracking). Community data (users, submissions, votes, follows,
+> notifications) persists in Node 24's built-in `node:sqlite` (`db.js`) instead of
+> Supabase; the trending pool is cached in an in-memory `Map` instead of Redis; the
+> session token + identity live in an encrypted httpOnly cookie. Hardening: the
+> default session key is refused in production, `/api/push` + `/api/vote` are
+> rate-limited, and every response carries security headers (CSP, `nosniff`,
+> `X-Frame-Options`, `Referrer-Policy`, HSTS on HTTPS).
 
 ## 10. GitHub API Endpoints Used
 | Purpose | Endpoint |
@@ -118,4 +129,5 @@ client-side, so personal taste weights never leave the browser.
 **Phase 2:** Personalized ranking weights, weekly recap, streaks, "Your Stack" profile
 **Phase 3:** Topic-based filtering/onboarding, wildcard tuning, share cards
 **Phase 4 (community platform):** GitHub-connected profiles + reputation/levels, one-owned-repo-per-day push into the feed, upvotes + weekly leaderboard, taste-first ranking blend, server-side persistence (`node:sqlite`)
+**Platform upgrade (Harden · Social · Discovery):** production session-key refusal + rate limiting + security headers; follow/unfollow + Following feed + notifications; HN-style hot score + Explore (hot/new/top pushes, builder search, topic pages). See [UPGRADE_PLAN.md](UPGRADE_PLAN.md)
 **Later:** Sponsored/promoted repo slots, richer README rendering, team/org discovery mode

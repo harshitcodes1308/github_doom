@@ -8,14 +8,24 @@ const path = require('path');
 // Tests use an ephemeral in-memory DB so they never touch the real file.
 if (process.argv.includes('--selftest') && !process.env.RS_DB) process.env.RS_DB = ':memory:';
 const db = require('./db.js'); // built-in SQLite: users, submissions, votes (community data only)
+const Rank = require('./public/rank.js'); // pure ranking core; server uses hotScore() for the "hot" sort
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const CLIENT_ID = (process.env.GITHUB_CLIENT_ID || '').trim() || undefined;
 const CLIENT_SECRET = (process.env.GITHUB_CLIENT_SECRET || '').trim(); // trim: stray quotes/spaces in .env break the token exchange
 const APP_TOKEN = process.env.GITHUB_TOKEN; // optional: raises the public-feed rate limit
-const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-insecure-secret-change-me';
+const DEFAULT_SECRET = 'dev-insecure-secret-change-me';
+const SESSION_SECRET = process.env.SESSION_SECRET || DEFAULT_SECRET;
+const IS_PROD = process.env.NODE_ENV === 'production';
 const SCOPE = 'public_repo';
+// In production a default/empty SESSION_SECRET makes every session cookie forgeable
+// (the encryption key is public). Refuse to boot rather than run insecurely.
+if (IS_PROD && SESSION_SECRET === DEFAULT_SECRET && !process.argv.includes('--selftest')) {
+  console.error('FATAL: SESSION_SECRET must be set in production (the default key makes session cookies forgeable).');
+  console.error('  Generate one:  node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"');
+  process.exit(1);
+}
 
 // --- session token: AES-256-GCM inside an httpOnly cookie (no DB needed) ---
 const KEY = crypto.createHash('sha256').update(SESSION_SECRET).digest();
@@ -149,7 +159,44 @@ function serveStatic(res, file, type) {
   });
 }
 
+// --- security headers (defense-in-depth; set once, merged into every writeHead) ---
+// script-src 'self' => no inline scripts (index.html loads only external files, and
+// the former inline img onerror handlers moved to one delegated listener in app.js).
+// img/font/style stay open to https so external fonts + README images still render.
+const CSP = [
+  "default-src 'self'", "base-uri 'self'", "object-src 'none'", "frame-ancestors 'none'",
+  "form-action 'self'", "script-src 'self'", "connect-src 'self'",
+  "img-src 'self' data: https:", "font-src 'self' https:", "style-src 'self' 'unsafe-inline' https:",
+].join('; ');
+function setSecurityHeaders(res) {
+  res.setHeader('Content-Security-Policy', CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (BASE_URL.startsWith('https')) res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+}
+
+// --- fixed-window rate limiter (in-memory Map, same spirit as the feed cache) ---
+// Caps mutating endpoints per user so a single account can't hammer votes/pushes.
+const rlHits = new Map(); // key -> { count, resetAt }
+function rateLimit(key, max, windowMs, now = Date.now()) {
+  const e = rlHits.get(key);
+  if (!e || now >= e.resetAt) { rlHits.set(key, { count: 1, resetAt: now + windowMs }); return { ok: true, retryAfter: 0 }; }
+  if (e.count >= max) return { ok: false, retryAfter: Math.ceil((e.resetAt - now) / 1000) };
+  e.count++;
+  return { ok: true, retryAfter: 0 };
+}
+// Reject + emit Retry-After when over budget; returns true if the request was blocked.
+function limited(res, key, max, windowMs) {
+  const r = rateLimit(key, max, windowMs);
+  if (r.ok) return false;
+  res.setHeader('Retry-After', String(r.retryAfter));
+  sendJSON(res, 429, { error: 'rate_limited', retryAfter: r.retryAfter });
+  return true;
+}
+
 async function handle(req, res) {
+  setSecurityHeaders(res);
   const url = new URL(req.url, BASE_URL);
   const p = url.pathname;
   try {
@@ -205,7 +252,10 @@ async function handle(req, res) {
     }
 
     // --- api ---
-    if (p === '/api/me') return sendJSON(res, 200, { loggedIn: !!sessionToken(req), user: sessionUser(req) });
+    if (p === '/api/me') {
+      const u = sessionUser(req);
+      return sendJSON(res, 200, { loggedIn: !!sessionToken(req), user: u, unread: u ? db.unreadCount(u.id) : 0 });
+    }
 
     // the user's own PUBLIC repos, for the daily-push picker
     if (p === '/api/my-repos') {
@@ -229,6 +279,7 @@ async function handle(req, res) {
       if (!token) return sendJSON(res, 401, { error: 'not_connected' });
       const user = sessionUser(req);
       if (!user) return sendJSON(res, 401, { error: 'reauth' }); // need identity to attribute the push
+      if (limited(res, `push:${user.id}`, 20, 60000)) return; // 20/min: push hits GitHub
       const repo = url.searchParams.get('repo') || '';
       if (!validRepo(repo)) return sendJSON(res, 400, { error: 'bad_repo' });
       if (db.submittedToday(user.id)) return sendJSON(res, 429, { error: 'already_pushed_today' }); // cheap check first
@@ -250,11 +301,33 @@ async function handle(req, res) {
       if (!token) return sendJSON(res, 401, { error: 'not_connected' });
       const user = sessionUser(req);
       if (!user) return sendJSON(res, 401, { error: 'reauth' });
+      if (limited(res, `vote:${user.id}`, 60, 60000)) return; // 60/min per user
       const repo = url.searchParams.get('repo') || '';
       if (!validRepo(repo)) return sendJSON(res, 400, { error: 'bad_repo' });
       const sub = db.submissionByName(repo);
       if (!sub) return sendJSON(res, 404, { error: 'not_a_submission' });
-      return sendJSON(res, 200, { ok: true, ...db.toggleVote(sub.id, user.id) });
+      const out = db.toggleVote(sub.id, user.id);
+      // Tell the builder when someone upvotes their push (never on toggle-off,
+      // and addNotification() drops self-votes).
+      if (out.voted) db.addNotification({ userId: sub.user_id, type: 'upvote', actorId: user.id, submissionId: sub.id });
+      return sendJSON(res, 200, { ok: true, ...out });
+    }
+
+    // follow / unfollow another on-platform builder (toggle, self-follow guarded)
+    if (p === '/api/follow' && req.method === 'POST') {
+      const token = sessionToken(req);
+      if (!token) return sendJSON(res, 401, { error: 'not_connected' });
+      const me = sessionUser(req);
+      if (!me) return sendJSON(res, 401, { error: 'reauth' });
+      if (limited(res, `follow:${me.id}`, 60, 60000)) return; // 60/min per user
+      const login = url.searchParams.get('login') || '';
+      if (!/^[A-Za-z0-9-]{1,39}$/.test(login)) return sendJSON(res, 400, { error: 'bad_login' });
+      const target = db.getUserByLogin(login); // can only follow builders who've logged in here
+      if (!target) return sendJSON(res, 404, { error: 'not_on_platform' });
+      if (target.github_id === me.id) return sendJSON(res, 400, { error: 'cannot_follow_self' });
+      const out = db.toggleFollow(me.id, target.github_id);
+      if (out.following) db.addNotification({ userId: target.github_id, type: 'follow', actorId: me.id });
+      return sendJSON(res, 200, { ok: true, ...out });
     }
 
     // a builder's public profile: live GitHub data + their pushes + reputation
@@ -268,9 +341,13 @@ async function handle(req, res) {
       if (!r.ok) return sendJSON(res, r.status === 404 ? 404 : 502, { error: 'profile_unavailable' });
       const gu = await r.json();
       const local = db.getUser(gu.id); // null if they've never logged in here
+      const fc = db.followCounts(gu.id);
       return sendJSON(res, 200, {
         isSelf: !!(me && me.id === gu.id),
         onPlatform: !!local,
+        following: !!(me && local && db.isFollowing(me.id, gu.id)), // does the viewer follow them
+        platformFollowers: fc.followers,
+        platformFollowing: fc.following,
         profile: { id: gu.id, login: gu.login, name: gu.name, avatar: gu.avatar_url, bio: gu.bio,
           html_url: gu.html_url, followers: gu.followers, following: gu.following,
           public_repos: gu.public_repos, company: gu.company, location: gu.location,
@@ -286,22 +363,73 @@ async function handle(req, res) {
       return sendJSON(res, 200, { ...db.leaderboard({ sinceDays: 7, limit: 10 }), me: sessionUser(req) });
     }
 
+    // Explore: browse community pushes by topic/language, sorted hot|new|top.
+    // Public (no auth) — voterId only decorates the viewer's own upvote state.
+    if (p === '/api/submissions') {
+      const lang = url.searchParams.get('lang') || '';
+      const topic = url.searchParams.get('topic') || '';
+      const sort = url.searchParams.get('sort') || 'hot';
+      if ((lang && !validQuery(lang)) || (topic && !validQuery(topic))) return sendJSON(res, 400, { error: 'bad_filter' });
+      if (!['hot', 'new', 'top'].includes(sort)) return sendJSON(res, 400, { error: 'bad_sort' });
+      const me = sessionUser(req);
+      const lc = (s) => String(s || '').toLowerCase();
+      const list = db.listSubmissions({ limit: 200, voterId: me ? me.id : 0 })
+        .filter((r) => (!lang || lc(r.language) === lc(lang)) && (!topic || (r.topics || []).some((t) => lc(t) === lc(topic))));
+      const now = Date.now();
+      const hot = (r) => Rank.hotScore(r.votes, (now - r.submittedAtMs) / 3600000);
+      if (sort === 'top') list.sort((a, b) => (b.votes - a.votes) || (b.submittedAtMs - a.submittedAtMs));
+      else if (sort === 'hot') list.sort((a, b) => (hot(b) - hot(a)) || (b.submittedAtMs - a.submittedAtMs));
+      // 'new' keeps listSubmissions' created_at DESC order
+      return sendJSON(res, 200, { submissions: list.slice(0, 60), sort, lang, topic });
+    }
+
+    // Explore: search on-platform builders by login/name (empty q → browse all).
+    if (p === '/api/builders') {
+      const q = (url.searchParams.get('q') || '').trim();
+      if (q.length > 40) return sendJSON(res, 400, { error: 'bad_query' });
+      return sendJSON(res, 200, { builders: db.searchBuilders(q, 20), q });
+    }
+
+    // notifications: upvotes on your pushes + new followers (newest first)
+    if (p === '/api/notifications' && req.method === 'GET') {
+      const user = sessionUser(req);
+      if (!user) return sendJSON(res, 401, { error: 'not_connected' });
+      return sendJSON(res, 200, { notifications: db.listNotifications(user.id), unread: db.unreadCount(user.id) });
+    }
+    if (p === '/api/notifications/read' && req.method === 'POST') {
+      const user = sessionUser(req);
+      if (!user) return sendJSON(res, 401, { error: 'not_connected' });
+      db.markAllRead(user.id);
+      return sendJSON(res, 200, { ok: true });
+    }
+
     if (p === '/api/feed') {
       const lang = url.searchParams.get('lang') || '';
       const topic = url.searchParams.get('topic') || '';
+      const mode = url.searchParams.get('mode') || '';
       if ((lang && !validQuery(lang)) || (topic && !validQuery(topic))) return sendJSON(res, 400, { error: 'bad_filter' });
+      const token = sessionToken(req);
+      const user = sessionUser(req);
+      const lc = (s) => String(s || '').toLowerCase();
+      const passes = (r) => (!lang || lc(r.language) === lc(lang))
+        && (!topic || (r.topics || []).some((t) => lc(t) === lc(topic)));
+
+      // "Following" feed: only pushes from builders this user follows — no
+      // trending fill-in, so it stays a pure signal of who they chose to follow.
+      if (mode === 'following') {
+        if (!user) return sendJSON(res, 401, { error: 'not_connected' });
+        const subs = db.listSubmissionsFor(db.followingIds(user.id), { voterId: user.id, limit: 60 }).filter(passes);
+        const starred = token ? await starredSet(subs.map((r) => r.full_name), token) : [];
+        return sendJSON(res, 200, { repos: subs, fallback: false, loggedIn: !!token, starred, me: user, mode: 'following' });
+      }
+
       let feed;
       try { feed = await getFeed(lang, topic); }
       catch (e) { feed = { repos: sampleFeed(), fallback: true }; }
-      const token = sessionToken(req);
-      const user = sessionUser(req);
       // Community submissions lead the pool, then GitHub trending fills in.
       // Dedupe by full_name (a submitted repo wins over its trending copy) and
       // apply the active lang/topic filter to submissions too. Client-side
       // rank.js then blends personal taste with the community signals below.
-      const lc = (s) => String(s || '').toLowerCase();
-      const passes = (r) => (!lang || lc(r.language) === lc(lang))
-        && (!topic || (r.topics || []).some((t) => lc(t) === lc(topic)));
       const seen = new Set();
       const merged = [];
       for (const s of db.listSubmissions({ limit: 60, voterId: user ? user.id : 0 }))
@@ -387,6 +515,14 @@ if (process.argv.includes('--selftest')) {
   assert.strictEqual(sessionToken(jarFor('gho_legacy')), 'gho_legacy', 'legacy token cookie still yields a token');
   assert.strictEqual(sessionUser(jarFor('gho_legacy')), null, 'legacy token cookie has no identity');
 
+  // rate limiter: fixed window, deterministic with an injected clock
+  const rlNow = 5_000_000;
+  assert.ok(rateLimit('t:selftest', 2, 1000, rlNow).ok, 'rate limit: 1st call ok');
+  assert.ok(rateLimit('t:selftest', 2, 1000, rlNow).ok, 'rate limit: 2nd call ok');
+  assert.ok(!rateLimit('t:selftest', 2, 1000, rlNow).ok, 'rate limit: 3rd call blocked in-window');
+  assert.strictEqual(rateLimit('t:selftest', 2, 1000, rlNow).retryAfter, 1, 'rate limit: reports retryAfter seconds');
+  assert.ok(rateLimit('t:selftest', 2, 1000, rlNow + 1001).ok, 'rate limit: window resets after it elapses');
+
   // ranking core (PRD §7) — pure, shared with the browser
   const Rank = require('./public/rank.js');
   const pool = [
@@ -416,6 +552,10 @@ if (process.argv.includes('--selftest')) {
   ];
   assert.strictEqual(Rank.rankRepos(subPool, {}, { now: nowT })[0].full_name,
     's/hot', 'blend: fresh high-vote submission ranks first');
+  // HN-style hot score (Phase 3): monotonic ↑ in votes, ↓ in age; 0 without votes
+  assert.ok(Rank.hotScore(20, 5) > Rank.hotScore(10, 5), 'hot: more votes ranks hotter');
+  assert.ok(Rank.hotScore(10, 1) > Rank.hotScore(10, 48), 'hot: newer ranks hotter than older');
+  assert.strictEqual(Rank.hotScore(0, 3), 0, 'hot: no votes scores zero');
 
   // drive the real router with mock req/res — no socket (sandbox blocks listen)
   const mockRes = () => { let done; const p = new Promise((r) => (done = r)); const h = {};
@@ -433,8 +573,11 @@ if (process.argv.includes('--selftest')) {
   (async () => {
     let r = await route('GET', '/');
     assert.ok(r.status === 200 && r.body.includes('RepoScroll'), 'GET / serves the page');
+    assert.ok(/script-src 'self'/.test(r.getHeader('Content-Security-Policy') || '')
+      && r.getHeader('X-Frame-Options') === 'DENY'
+      && r.getHeader('X-Content-Type-Options') === 'nosniff', 'security headers set on responses');
     r = await route('GET', '/api/me');
-    assert.deepStrictEqual(JSON.parse(r.body), { loggedIn: false, user: null }, 'GET /api/me logged out');
+    assert.deepStrictEqual(JSON.parse(r.body), { loggedIn: false, user: null, unread: 0 }, 'GET /api/me logged out');
     r = await route('GET', '/api/me', cookie(t));
     { const me = JSON.parse(r.body); assert.ok(me.loggedIn === true && me.user === null, 'legacy token cookie -> loggedIn, no identity'); }
     r = await route('GET', '/api/feed'); // network blocked -> fallback sample
@@ -470,6 +613,26 @@ if (process.argv.includes('--selftest')) {
     assert.strictEqual(db.pushedCount(1), 1, 'pushed count');
     { const lb = db.leaderboard();
       assert.ok(lb.topSubmissions[0].full_name === 'ada/one' && lb.topBuilders[0].login === 'ada', 'leaderboard shape'); }
+
+    // ---- community: follows + notifications (pure db.js) ---------------------
+    assert.deepStrictEqual(db.toggleFollow(2, 1), { following: true, followers: 1 }, 'follow adds an edge');
+    assert.ok(db.isFollowing(2, 1) && !db.isFollowing(1, 2), 'isFollowing is directional');
+    assert.deepStrictEqual(db.followCounts(1), { followers: 1, following: 0 }, 'follow counts (followee side)');
+    assert.deepStrictEqual(db.followingIds(2), [1], 'followingIds lists who you follow');
+    assert.deepStrictEqual(db.toggleFollow(2, 1), { following: false, followers: 0 }, 'toggle unfollows');
+    db.toggleFollow(2, 1); // lin follows ada, who pushed ada/one earlier
+    { const ff = db.listSubmissionsFor(db.followingIds(2), { voterId: 2 });
+      assert.ok(ff.length === 1 && ff[0].full_name === 'ada/one', 'following feed = pushes from followed builders'); }
+    assert.deepStrictEqual(db.listSubmissionsFor([], {}), [], 'following feed empty when you follow no one');
+    db.addNotification({ userId: 1, type: 'upvote', actorId: 2, submissionId: seeded.id });
+    db.addNotification({ userId: 1, type: 'follow', actorId: 2 });
+    db.addNotification({ userId: 1, type: 'upvote', actorId: 1, submissionId: seeded.id }); // self-action ignored
+    assert.strictEqual(db.unreadCount(1), 2, 'two distinct notifications, self-action ignored');
+    assert.ok(db.listNotifications(1).length === 2, 'notifications list every unread event');
+    db.addNotification({ userId: 1, type: 'upvote', actorId: 2, submissionId: seeded.id }); // repeat
+    assert.strictEqual(db.unreadCount(1), 2, 'repeat notification collapses onto one row');
+    assert.strictEqual(db.markAllRead(1), 2, 'markAllRead clears the unread ones');
+    assert.strictEqual(db.unreadCount(1), 0, 'nothing unread after markAllRead');
 
     // ---- community: routes (network stubbed in-process; DB is :memory:) -------
     const realGh = gh;
@@ -523,6 +686,64 @@ if (process.argv.includes('--selftest')) {
     r = await route('POST', '/api/vote?repo=router/app', idCookie({ id: 1, login: 'ada' }));
     { const v = JSON.parse(r.body); assert.ok(v.voted === false && v.votes === 0, 'vote route toggles off'); }
 
+    // ---- community: follow + notifications routes (no network) ----------------
+    r = await route('POST', '/api/follow?login=router');
+    assert.strictEqual(r.status, 401, 'follow logged out -> 401');
+    r = await route('POST', '/api/follow?login=router', idCookie(router));
+    assert.ok(r.status === 400 && JSON.parse(r.body).error === 'cannot_follow_self', 'cannot follow yourself');
+    r = await route('POST', '/api/follow?login=ghost', idCookie(router));
+    assert.ok(r.status === 404 && JSON.parse(r.body).error === 'not_on_platform', 'follow non-member -> 404');
+    r = await route('POST', '/api/follow?login=router', idCookie({ id: 1, login: 'ada' }));
+    { const f = JSON.parse(r.body); assert.ok(r.status === 200 && f.following === true && f.followers === 1, 'ada follows router'); }
+    // router was upvoted by ada earlier (that notification persists past the toggle-off) and now followed
+    r = await route('GET', '/api/notifications', idCookie(router));
+    { const n = JSON.parse(r.body);
+      assert.ok(n.unread === 2 && n.notifications.some((x) => x.type === 'follow') && n.notifications.some((x) => x.type === 'upvote'),
+        'upvote + follow both notified the builder'); }
+    r = await route('GET', '/api/me', idCookie(router));
+    assert.strictEqual(JSON.parse(r.body).unread, 2, '/api/me carries the unread count');
+    r = await route('GET', '/api/feed?mode=following', idCookie({ id: 1, login: 'ada' }));
+    { const f = JSON.parse(r.body);
+      assert.ok(f.mode === 'following' && f.repos.some((x) => x.full_name === 'router/app'), 'following feed shows followed builder pushes'); }
+    r = await route('POST', '/api/notifications/read', idCookie(router));
+    assert.ok(JSON.parse(r.body).ok, 'mark notifications read');
+    r = await route('GET', '/api/notifications', idCookie(router));
+    assert.strictEqual(JSON.parse(r.body).unread, 0, 'notifications read -> unread 0');
+    r = await route('POST', '/api/follow?login=router', idCookie({ id: 1, login: 'ada' }));
+    assert.ok(JSON.parse(r.body).following === false, 'follow toggles off');
+
+    // ---- Phase 3: Explore — submissions browse/sort + builder search ----------
+    // DB now holds ada/one (Rust, 1 vote) and router/app (TypeScript, topic web, 0 votes).
+    r = await route('GET', '/api/submissions?sort=top');
+    { const s = JSON.parse(r.body);
+      assert.ok(r.status === 200 && s.sort === 'top' && s.submissions[0].full_name === 'ada/one', 'submissions top: most-upvoted first'); }
+    r = await route('GET', '/api/submissions?sort=new');
+    assert.strictEqual(JSON.parse(r.body).submissions[0].full_name, 'router/app', 'submissions new: most-recent first');
+    r = await route('GET', '/api/submissions?sort=hot');
+    assert.strictEqual(JSON.parse(r.body).submissions[0].full_name, 'ada/one', 'submissions hot: upvoted-and-fresh leads');
+    r = await route('GET', '/api/submissions?lang=Rust');
+    { const s = JSON.parse(r.body);
+      assert.ok(s.submissions.length === 1 && s.submissions[0].full_name === 'ada/one', 'submissions lang filter'); }
+    r = await route('GET', '/api/submissions?topic=web');
+    { const s = JSON.parse(r.body);
+      assert.ok(s.submissions.length === 1 && s.submissions[0].full_name === 'router/app', 'submissions topic filter'); }
+    r = await route('GET', '/api/submissions?sort=sideways');
+    assert.strictEqual(r.status, 400, 'submissions bad sort -> 400');
+    r = await route('GET', '/api/submissions?lang=' + encodeURIComponent('x; drop'));
+    assert.strictEqual(r.status, 400, 'submissions bad filter -> 400');
+
+    // builder search: by login, by name (case-insensitive), browse-all reputation order
+    r = await route('GET', '/api/builders?q=rout');
+    { const b = JSON.parse(r.body);
+      assert.ok(r.status === 200 && b.builders.some((x) => x.login === 'router'), 'builders search by login'); }
+    r = await route('GET', '/api/builders?q=Router');
+    assert.ok(JSON.parse(r.body).builders.some((x) => x.login === 'router'), 'builders search by name (case-insensitive)');
+    r = await route('GET', '/api/builders');
+    { const b = JSON.parse(r.body);
+      assert.ok(b.builders.length >= 2 && b.builders[0].login === 'ada', 'builders browse: reputation-ranked (ada leads)'); }
+    r = await route('GET', '/api/builders?q=' + 'x'.repeat(41));
+    assert.strictEqual(r.status, 400, 'builders overlong query -> 400');
+
     gh = realGh; // restore before the feed test (which exercises the real fallback)
     r = await route('GET', '/api/feed'); // no cookie -> no starred() network call; submissions still merge
     { const f2 = JSON.parse(r.body);
@@ -548,6 +769,6 @@ server.on('error', (e) => {
 server.listen(SOCK || PORT, () => {
   console.log(`RepoScroll on ${SOCK || BASE_URL}`);
   if (!CLIENT_ID) console.log('  (set GITHUB_CLIENT_ID/SECRET to enable starring — see README)');
-  if (CLIENT_ID && SESSION_SECRET === 'dev-insecure-secret-change-me')
+  if (CLIENT_ID && SESSION_SECRET === DEFAULT_SECRET)
     console.log('  WARNING: set SESSION_SECRET — the default key makes session cookies forgeable.');
 });

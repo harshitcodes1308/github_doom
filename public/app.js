@@ -26,10 +26,13 @@ const feed = $('feed'), scrim = $('scrim'), sheetContent = $('sheetContent'), on
 const authBtn = $('authBtn'), savedBtn = $('savedBtn'), savedN = $('savedN');
 const filterBtn = $('filterBtn'), streakChip = $('streakChip'), streakN = $('streakN'), toastEl = $('toast');
 const pushBtn = $('pushBtn'), leaderBtn = $('leaderBtn');
+const bellBtn = $('bellBtn'), bellN = $('bellN'), feedTabs = $('feedTabs');
 
 // ---- state ----
 let loggedIn = false, me = null, repos = [], repoByName = new Map(), io = null, reduced = false;
 let filter = { lang: '', topic: '' };
+let feedMode = 'foryou'; // 'foryou' (taste-ranked pool) | 'following' (only builders you follow)
+let unread = 0;          // notification count from /api/me, mirrored on the bell badge
 const saved = new Set(getJSON('rs_saved', []));
 const acted = new Set(), skipCounted = new Set(); // per session: don't count acted-on cards as skips
 
@@ -78,8 +81,24 @@ function updateStreak() {
 }
 
 // ---- helpers ----
+// Broken images (avatars that 404, README images) remove themselves. This replaces
+// the inline `onerror="this.remove()"` handlers, which the CSP (script-src 'self')
+// blocks. The `error` event doesn't bubble, so we listen in the capture phase.
+document.addEventListener('error', (e) => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG') t.remove();
+}, true);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmt = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n || 0);
+// compact relative time ("3h", "2d", "just now") for notification rows
+function timeAgo(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return 'just now';
+  const m = s / 60; if (m < 60) return `${Math.floor(m)}m`;
+  const h = m / 60; if (h < 24) return `${Math.floor(h)}h`;
+  const d = h / 24; if (d < 7) return `${Math.floor(d)}d`;
+  return `${Math.floor(d / 7)}w`;
+}
 const langColor = (l) => LANG_COLOR[l] || hashColor(l || 'unknown');
 function hashColor(s) { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return `hsl(${h % 360} 52% 55%)`; }
 
@@ -89,7 +108,7 @@ function cardHTML(r, i, starred) {
   const active = r.pushed_days <= 0 ? 'today' : `${r.pushed_days}d`;
   const hot = r.stars_per_week >= 100;
   const sub = r.submission && r.submittedBy;
-  const badge = sub ? `<button class="builtby" data-builder="${esc(r.submittedBy.login)}" title="See @${esc(r.submittedBy.login)}'s profile">${r.submittedBy.avatar ? `<img src="${esc(r.submittedBy.avatar)}" alt="" onerror="this.remove()">` : ''}🚀 built by <b>@${esc(r.submittedBy.login)}</b></button>` : '';
+  const badge = sub ? `<button class="builtby" data-builder="${esc(r.submittedBy.login)}" title="See @${esc(r.submittedBy.login)}'s profile">${r.submittedBy.avatar ? `<img src="${esc(r.submittedBy.avatar)}" alt="">` : ''}🚀 built by <b>@${esc(r.submittedBy.login)}</b></button>` : '';
   const upvote = sub ? `<button class="railbtn up${r.voted ? ' on' : ''}" data-act="up" aria-label="Upvote"><span class="ic">${ICON.up}</span><span class="cnt">${fmt(r.votes || 0)}</span></button>` : '';
   return `<section class="card" data-repo="${esc(r.full_name)}" data-clone="${esc(r.clone_url)}" style="--lc:${langColor(r.language)}">
     <div class="bg"></div><div class="grain"></div>
@@ -97,7 +116,7 @@ function cardHTML(r, i, starred) {
       <div class="eyebrow"><span class="rank">#${i + 1}</span><span>/</span><span>${sub ? 'community' : 'discover'}</span>${hot ? '<span>/</span><span class="heat">🔥 rising</span>' : ''}</div>
       ${badge}
       <div class="head">
-        ${r.avatar ? `<img src="${esc(r.avatar)}" alt="" onerror="this.remove()">` : ''}
+        ${r.avatar ? `<img src="${esc(r.avatar)}" alt="">` : ''}
         <span class="owner">${esc(r.owner)}/</span>
         <span class="langchip"><span class="dot"></span>${esc(r.language || 'unknown')}</span>
       </div>
@@ -126,9 +145,13 @@ async function loadFeed() {
   const q = new URLSearchParams();
   if (filter.lang) q.set('lang', filter.lang);
   if (filter.topic) q.set('topic', filter.topic);
+  if (feedMode === 'following') q.set('mode', 'following');
   const data = await fetch('/api/feed?' + q).then((r) => r.json()).catch(() => null);
   if (!data || !data.repos || !data.repos.length) {
-    feed.innerHTML = `<section class="card"><div class="content"><h2 class="repo">Nothing here</h2><p class="desc">No repos matched. Try clearing filters, or check the server / GitHub token.</p></div></section>`;
+    feed.innerHTML = feedMode === 'following'
+      ? `<section class="card"><div class="content"><h2 class="repo">Quiet in here</h2><p class="desc">Repos from builders you follow show up here. Tap a <b>🚀 built by</b> badge or a leaderboard name to find people, then follow them.</p></div></section>`
+      : `<section class="card"><div class="content"><h2 class="repo">Nothing here</h2><p class="desc">No repos matched. Try clearing filters, or check the server / GitHub token.</p></div></section>`;
+    observeSkips();
     return;
   }
   loggedIn = data.loggedIn; if (data.me) me = data.me; syncAuth();
@@ -265,11 +288,16 @@ function openSaved() {
 sheetContent.addEventListener('click', (e) => {
   const un = e.target.closest('[data-unsave]');
   if (un) { saved.delete(un.dataset.unsave); persistSaved(); openSaved(); return; }
+  if (e.target.closest('[data-open-push]')) return openPush();
   const push = e.target.closest('[data-push]');
   if (push) return pushRepo(push.dataset.push, push);
   const builder = e.target.closest('[data-builder]');
   if (builder) return openProfile(builder.dataset.builder);
-  if (e.target.closest('[data-open-leader]')) return openLeaderboard();
+  const stopic = e.target.closest('[data-topic]');
+  if (stopic) return applyTopic(stopic.dataset.topic);
+  const srd = e.target.closest('[data-readme]');
+  if (srd) return openReadme(srd.dataset.readme);
+  if (e.target.closest('[data-open-leader]')) return openExplore();
   if (e.target.closest('[data-logout]')) { fetch('/auth/logout', { method: 'POST' }).then(() => location.reload()); }
 });
 
@@ -363,39 +391,136 @@ async function openProfile(login) {
       <span class="ds">${s.description ? esc(s.description) : (s.language || 'repo')}</span></span>
       <span class="vt">▲ ${fmt(s.votes)}</span></div>`).join('')
     : `<p class="empty">${d.isSelf ? "You haven't pushed a repo yet — tap ＋ to share one." : 'No repos pushed yet.'}</p>`;
+  // you can only follow builders who've joined RepoScroll (onPlatform), never yourself
+  const canFollow = loggedIn && !d.isSelf && d.onPlatform;
+  const followBtnHTML = canFollow
+    ? `<button class="${d.following ? 'btn-ghost fl following' : 'btn-primary fl'}" id="followBtn">${d.following ? '✓ Following' : '＋ Follow'}</button>`
+    : '';
   setSheet(`<div class="pf-hero">
-      ${p.avatar ? `<img class="av" src="${esc(p.avatar)}" alt="" onerror="this.remove()">` : ''}
+      ${p.avatar ? `<img class="av" src="${esc(p.avatar)}" alt="">` : ''}
       <div class="pf-id"><div class="pf-name">${esc(p.name || p.login)}</div><div class="pf-login">@${esc(p.login)}</div>
         <a class="pf-gh" href="${esc(p.html_url)}" target="_blank" rel="noopener">⚡ Connected via GitHub</a></div></div>
     ${p.bio ? `<p class="pf-bio">${esc(p.bio)}</p>` : ''}
     <div class="pf-meta">${meta}</div>
+    ${d.onPlatform ? `<div class="pf-follows"><b id="followCount">${fmt(d.platformFollowers)}</b> followers<span class="sep">·</span><b>${fmt(d.platformFollowing)}</b> following<span class="sep">·</span>on RepoScroll</div>` : ''}
     <div class="pf-level"><span class="lv">${lv.emoji} ${esc(lv.name)}</span><span class="rep">${fmt(d.reputation)} upvotes earned<br>${lv.next}</span></div>
     <div class="tiles">${tiles}</div>
     <div id="pfStack"></div>
     <div class="pf-section">Pushed${pushed.length ? ' · ' + pushed.length : ''}</div>${pushedHTML}
     <div class="pf-actions">
-      ${d.isSelf ? '<button class="btn-primary" data-open-push>Push a repo</button>' : ''}
-      <button class="${d.isSelf ? 'btn-ghost' : 'btn-primary'}" id="shareProfile">Share</button>
+      ${d.isSelf ? '<button class="btn-primary" data-open-push>Push a repo</button>' : followBtnHTML}
+      <button class="${d.isSelf || canFollow ? 'btn-ghost' : 'btn-primary'}" id="shareProfile">Share</button>
       ${d.isSelf ? '<button class="btn-ghost" data-logout>Log out</button>' : ''}</div>`);
   if (d.isSelf) loadStackInto($('pfStack'));
   $('shareProfile')?.addEventListener('click', () => shareProfileImage(p, d, lv));
+  $('followBtn')?.addEventListener('click', (e) => toggleFollowUser(p.login, e.currentTarget));
 }
 
-async function openLeaderboard() {
-  openSheet('<h3>Leaderboard</h3><div class="sub">loading…</div>');
-  const d = await fetch('/api/leaderboard').then((r) => r.json()).catch(() => null);
-  if (!d || d.error) return setSheet('<h3>Leaderboard</h3><p class="empty">Couldn\'t load the leaderboard.</p>');
-  const row = (rank, avatar, a, b, vt, login) => `<button class="lb-row" data-builder="${esc(login)}">
-      <span class="rk ${rank <= 3 ? 'top' : ''}">${rank}</span>
-      ${avatar ? `<img src="${esc(avatar)}" alt="" onerror="this.remove()">` : ''}
-      <span class="nm"><span class="a">${a}</span><span class="b">${b}</span></span><span class="vt">${vt}</span></button>`;
-  const subs = (d.topSubmissions || []).map((s, i) => row(i + 1, s.submittedBy.avatar, esc(s.full_name), `by @${esc(s.submittedBy.login)}${s.language ? ' · ' + esc(s.language) : ''}`, `▲ ${fmt(s.votes)}`, s.submittedBy.login)).join('')
-    || '<p class="empty">No repos pushed yet — be the first with ＋.</p>';
-  const builders = (d.topBuilders || []).map((b, i) => row(i + 1, b.avatar, '@' + esc(b.login), `${fmt(b.pushed)} pushed`, `${fmt(b.reputation)} ▲`, b.login)).join('')
-    || '<p class="empty">No builders yet.</p>';
-  setSheet(`<h3>Leaderboard</h3><div class="sub">the community's best</div>
-    <div class="pf-section">🔥 Top repos · this week</div>${subs}
-    <div class="pf-section">🏆 Top builders</div>${builders}`);
+// ---- Explore (discover builders + fresh community pushes) ----
+// Folds the old leaderboard in: builder search (empty = reputation-ranked, i.e.
+// "top builders") + community pushes sorted hot|new|top + topic chips that open
+// a filtered feed. Rows reuse the .lb-row look.
+const EXPLORE_TOPICS = ['ai', 'cli', 'web', 'api', 'game', 'database', 'devtools', 'security', 'machine-learning', 'react'];
+let exSort = 'hot';
+const exBuilderRow = (b, i) => `<button class="lb-row" data-builder="${esc(b.login)}">
+    <span class="rk ${i < 3 ? 'top' : ''}">${i + 1}</span>
+    ${b.avatar ? `<img src="${esc(b.avatar)}" alt="">` : ''}
+    <span class="nm"><span class="a">@${esc(b.login)}</span><span class="b">${fmt(b.pushed)} pushed</span></span>
+    <span class="vt">${fmt(b.reputation)} ▲</span></button>`;
+const exSubRow = (s) => `<button class="lb-row" data-readme="${esc(s.full_name)}">
+    ${s.submittedBy.avatar ? `<img src="${esc(s.submittedBy.avatar)}" alt="">` : ''}
+    <span class="nm"><span class="a">${esc(s.full_name)}</span><span class="b">by @${esc(s.submittedBy.login)}${s.language ? ' · ' + esc(s.language) : ''}</span></span>
+    <span class="vt">▲ ${fmt(s.votes)}</span></button>`;
+
+async function loadExploreBuilders(q) {
+  const d = await fetch('/api/builders?q=' + encodeURIComponent(q || '')).then((r) => r.json()).catch(() => null);
+  const box = $('exBuilders'); if (!box) return; // sheet closed/changed while loading
+  const list = (d && d.builders) || [];
+  box.innerHTML = list.length ? list.map(exBuilderRow).join('')
+    : `<p class="empty">No builders${q ? ` match “${esc(q)}”` : ' yet'}.</p>`;
+}
+async function loadExploreSubs() {
+  const d = await fetch('/api/submissions?sort=' + exSort).then((r) => r.json()).catch(() => null);
+  const box = $('exSubs'); if (!box) return;
+  const list = (d && d.submissions) || [];
+  box.innerHTML = list.length ? list.map(exSubRow).join('')
+    : '<p class="empty">No repos pushed yet — be the first with ＋.</p>';
+}
+
+async function openExplore() {
+  exSort = 'hot';
+  openSheet(`<h3>Explore</h3><div class="sub">discover builders &amp; fresh pushes</div>
+    <div class="pf-section">Builders</div>
+    <input id="exSearch" class="ex-search" type="search" placeholder="Search builders by name…" autocomplete="off" maxlength="40">
+    <div id="exBuilders"><p class="empty">Loading…</p></div>
+    <div class="pf-section">Community pushes</div>
+    <div class="ex-tabs" id="exSort" role="tablist" aria-label="Sort pushes">
+      <button role="tab" data-sort="hot" aria-selected="true">🔥 Hot</button>
+      <button role="tab" data-sort="new" aria-selected="false">🆕 New</button>
+      <button role="tab" data-sort="top" aria-selected="false">🏆 Top</button></div>
+    <div id="exSubs"><p class="empty">Loading…</p></div>
+    <div class="pf-section">Browse topics</div>
+    <div class="ex-topics">${EXPLORE_TOPICS.map((t) => `<button class="topic" data-topic="${esc(t)}">${esc(t)}</button>`).join('')}</div>`);
+  loadExploreBuilders('');
+  loadExploreSubs();
+  const search = $('exSearch');
+  let deb;
+  search?.addEventListener('input', () => { clearTimeout(deb); deb = setTimeout(() => loadExploreBuilders(search.value.trim()), 220); });
+  $('exSort')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sort]'); if (!b) return;
+    exSort = b.dataset.sort;
+    $('exSort').querySelectorAll('button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
+    loadExploreSubs();
+  });
+}
+
+// ---- notifications (upvotes on your pushes + new followers) ----
+async function openNotifications() {
+  if (!loggedIn) { toast('Connect GitHub to see notifications'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
+  openSheet('<h3>Notifications</h3><div class="sub">loading…</div>');
+  const d = await fetch('/api/notifications').then((r) => r.json()).catch(() => null);
+  if (!d || d.error) return setSheet('<h3>Notifications</h3><p class="empty">Couldn\'t load notifications.</p>');
+  const items = d.notifications || [];
+  const line = (n) => {
+    const who = `<b>@${esc(n.actor.login)}</b>`;
+    if (n.type === 'follow') return { ico: '👤', tx: `${who} followed you`, ds: 'View their profile' };
+    return { ico: '▲', tx: `${who} upvoted your push`, ds: n.repo ? esc(n.repo) : 'a repo you pushed' };
+  };
+  const rows = items.map((n) => { const l = line(n);
+    return `<button class="nt-item${n.read ? '' : ' unread'}" data-builder="${esc(n.actor.login)}">
+      <span class="ico">${l.ico}</span>
+      ${n.actor.avatar ? `<img src="${esc(n.actor.avatar)}" alt="">` : ''}
+      <span class="tx">${l.tx}<span class="ds">${l.ds} · ${timeAgo(n.createdAtMs)}</span></span></button>`;
+  }).join('') || '<p class="empty">No notifications yet. Push a repo and get upvotes, or gain a follower.</p>';
+  setSheet(`<h3>Notifications</h3><div class="sub">upvotes on your pushes · new followers</div>${rows}`);
+  // opening the list clears the unread state (server + bell badge)
+  if (unread > 0) { fetch('/api/notifications/read', { method: 'POST' }).catch(() => {}); unread = 0; syncBell(); }
+}
+
+// follow / unfollow a builder from their profile (optimistic, reconciled)
+async function toggleFollowUser(login, btn) {
+  if (!loggedIn) { toast('Connect GitHub to follow builders'); return void setTimeout(() => (location.href = '/auth/login'), 700); }
+  const wasFollowing = btn.classList.contains('following');
+  btn.disabled = true;
+  const res = await fetch(`/api/follow?login=${encodeURIComponent(login)}`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  btn.disabled = false;
+  if (!res.ok) {
+    const msg = { not_on_platform: `@${login} hasn't joined RepoScroll yet.`, cannot_follow_self: "That's you!",
+      not_connected: 'Connect GitHub to follow.', reauth: 'Reconnect GitHub to follow.' }[data.error] || 'Could not update follow.';
+    toast(msg, true);
+    if (data.error === 'reauth' || data.error === 'not_connected') setTimeout(() => (location.href = '/auth/login'), 900);
+    return;
+  }
+  applyFollowState(btn, data.following);
+  const cnt = $('followCount');
+  if (cnt) cnt.textContent = fmt(data.followers);
+  if (data.following && !wasFollowing) toast(`Following @${login} — their pushes are in your Following feed`);
+}
+function applyFollowState(btn, following) {
+  btn.classList.toggle('following', following);
+  btn.className = (following ? 'btn-ghost' : 'btn-primary') + ' fl' + (following ? ' following' : '');
+  btn.textContent = following ? '✓ Following' : '＋ Follow';
 }
 
 // weekly recap + streak (PRD §8)
@@ -522,16 +647,36 @@ function syncAuth() {
     authBtn.className = loggedIn ? 'chip gold' : 'chip'; authBtn.title = loggedIn ? 'Your profile' : 'Connect GitHub';
     authBtn.textContent = loggedIn ? '✓ Connected' : 'Connect';
   }
+  // the social surfaces (bell + For you/Following) only exist for signed-in builders
+  bellBtn.hidden = !loggedIn;
+  feedTabs.hidden = !loggedIn;
+  if (!loggedIn) { feedMode = 'foryou'; syncFeedTabs(); }
+  syncBell();
 }
+function syncBell() {
+  const show = loggedIn && unread > 0;
+  bellN.hidden = !show;
+  if (show) bellN.textContent = unread > 99 ? '99+' : String(unread);
+}
+const syncFeedTabs = () => feedTabs.querySelectorAll('button').forEach((b) =>
+  b.setAttribute('aria-selected', String(b.dataset.mode === feedMode)));
 authBtn.addEventListener('click', () => {
   if (!loggedIn) return void (location.href = '/auth/login');
   openProfile(); // your own profile (logout lives inside it)
 });
 savedBtn.addEventListener('click', openSaved);
 pushBtn.addEventListener('click', openPush);
-leaderBtn.addEventListener('click', openLeaderboard);
+leaderBtn.addEventListener('click', openExplore);
 filterBtn.addEventListener('click', openFilter);
 streakChip.addEventListener('click', openRecap);
+bellBtn.addEventListener('click', openNotifications);
+// For you / Following segmented control
+feedTabs.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-mode]');
+  if (!b || b.dataset.mode === feedMode) return;
+  feedMode = b.dataset.mode; syncFeedTabs();
+  feed.scrollTo({ top: 0 }); loadFeed();
+});
 
 // ---- init ----
 (async function init() {
@@ -540,6 +685,6 @@ streakChip.addEventListener('click', openRecap);
   const streak = updateStreak();
   if (streak > 0) { streakChip.hidden = false; streakN.textContent = streak; }
   const meResp = await fetch('/api/me').then((r) => r.json()).catch(() => ({ loggedIn: false }));
-  loggedIn = meResp.loggedIn; me = meResp.user || null; syncAuth();
+  loggedIn = meResp.loggedIn; me = meResp.user || null; unread = meResp.unread || 0; syncAuth();
   if (!maybeOnboard()) loadFeed();
 })();

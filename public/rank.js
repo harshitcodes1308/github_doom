@@ -22,23 +22,31 @@
   }
 
   // ---- taste-first blend (the user's ranking choice) --------------------------
-  // Each repo's final score blends four NORMALIZED (0..1) terms, with personal
-  // taste the dominant single factor. Community terms are 0 for plain trending
-  // repos, so a feed with no submissions ranks exactly as before.
-  const WEIGHTS = { taste: 0.55, votes: 0.20, fresh: 0.15, vel: 0.10 };
+  // Each repo's final score blends three NORMALIZED (0..1) terms, with personal
+  // taste the dominant single factor. The community term is an HN-style "hot"
+  // score (upvotes discounted by age) — 0 for plain trending repos and voteless
+  // submissions, so a feed with no hot submissions ranks exactly as before.
+  const WEIGHTS = { taste: 0.55, hot: 0.35, vel: 0.10 };
   const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
   // score() spans roughly [-2, +4] → map linearly into 0..1 (monotonic, stable).
   const normTaste = (s) => clamp01((Math.max(-2, Math.min(4, s)) + 2) / 6);
-  const normVotes = (v) => Math.log2(1 + Math.max(0, v || 0)) / Math.log2(51);        // saturates ~50
   const normVel = (sp) => Math.log10(1 + Math.max(0, sp || 0)) / Math.log10(5001);     // saturates ~5k/wk
-  function freshness(repo, now) {                                                       // submissions only
+
+  // HN-style hotness: upvotes discounted by age. More votes ranks higher, older
+  // ranks lower; gravity 1.5 means a day-old push needs many more votes to match
+  // a fresh one.  hot(v, age) = v / (age + 2)^1.5   (monotonic ↑ in v, ↓ in age)
+  function hotScore(votes, ageHours) {
+    return Math.max(0, votes || 0) / Math.pow(Math.max(0, ageHours || 0) + 2, 1.5);
+  }
+  const HOT_MAX = 18; // ≈ hotScore(50 votes, age 0) — the practical ceiling
+  const normHot = (h) => clamp01(Math.log2(1 + h) / Math.log2(1 + HOT_MAX));
+  function repoHot(repo, now) {                                                         // submissions only
     if (!repo.submission || !repo.submittedAtMs) return 0;
-    return clamp01(1 - (now - repo.submittedAtMs) / 3600000 / 168);                     // linear decay over ~7 days
+    return hotScore(repo.votes, (now - repo.submittedAtMs) / 3600000);
   }
   function finalScore(repo, hist, now) {
     return WEIGHTS.taste * normTaste(score(repo, hist))
-      + WEIGHTS.votes * normVotes(repo.votes)
-      + WEIGHTS.fresh * freshness(repo, now)
+      + WEIGHTS.hot * normHot(repoHot(repo, now))
       + WEIGHTS.vel * normVel(repo.stars_per_week);
   }
 
@@ -72,7 +80,7 @@
     return out;
   }
 
-  const api = { rankRepos, score, finalScore, familiarLangs };
+  const api = { rankRepos, score, finalScore, hotScore, familiarLangs };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Rank = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

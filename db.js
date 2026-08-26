@@ -52,8 +52,26 @@ db.exec(`
     created_at    INTEGER NOT NULL,
     UNIQUE(submission_id, voter_id)           -- one upvote per person per repo
   );
+  CREATE TABLE IF NOT EXISTS follows (
+    follower_id INTEGER NOT NULL,             -- who is following
+    followee_id INTEGER NOT NULL,             -- who is followed
+    created_at  INTEGER NOT NULL,
+    UNIQUE(follower_id, followee_id)          -- one follow edge per pair
+  );
+  CREATE TABLE IF NOT EXISTS notifications (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,           -- recipient
+    type          TEXT NOT NULL,              -- 'upvote' | 'follow'
+    actor_id      INTEGER NOT NULL,           -- who triggered it
+    submission_id INTEGER NOT NULL DEFAULT 0, -- 0 for follows
+    created_at    INTEGER NOT NULL,
+    read_at       INTEGER,                    -- NULL until seen
+    UNIQUE(user_id, type, actor_id, submission_id)  -- collapse repeats (re-vote, re-follow)
+  );
   CREATE INDEX IF NOT EXISTS idx_votes_sub  ON votes(submission_id);
   CREATE INDEX IF NOT EXISTS idx_sub_time   ON submissions(created_at);
+  CREATE INDEX IF NOT EXISTS idx_follow_ee  ON follows(followee_id);
+  CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, read_at);
 `);
 
 const utcDay = (ts) => new Date(ts).toISOString().slice(0, 10);
@@ -201,10 +219,101 @@ function leaderboard({ sinceDays = 7, limit = 10, now = Date.now() } = {}) {
   };
 }
 
+// ---- browse / search builders (discovery) ------------------------------------
+// Match on-platform builders by login or name, ranked by reputation. Empty query
+// ('%') browses everyone. LIKE metacharacters in the query are escaped so user
+// input can't inject wildcards. Includes users with 0 pushes so search can find
+// someone to follow before they've pushed.
+const _searchBuilders = db.prepare(`
+  SELECT u.github_id AS id, u.login, u.avatar, u.name,
+         COUNT(DISTINCT s.id) AS pushed,
+         COUNT(v.voter_id)    AS reputation
+  FROM users u
+  LEFT JOIN submissions s ON s.user_id = u.github_id
+  LEFT JOIN votes v       ON v.submission_id = s.id
+  WHERE u.login LIKE @like ESCAPE '\\' OR u.name LIKE @like ESCAPE '\\'
+  GROUP BY u.github_id
+  ORDER BY reputation DESC, pushed DESC, u.login ASC
+  LIMIT @limit
+`);
+function searchBuilders(q, limit = 20) {
+  const like = q ? '%' + String(q).replace(/[\\%_]/g, '\\$&') + '%' : '%';
+  return _searchBuilders.all({ like, limit });
+}
+
+// ---- follows (the social graph) ----------------------------------------------
+const _delFollow   = db.prepare('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?');
+const _insFollow   = db.prepare('INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)');
+const _isFollowing = db.prepare('SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?');
+const _followers   = db.prepare('SELECT COUNT(*) AS n FROM follows WHERE followee_id = ?');
+const _following   = db.prepare('SELECT COUNT(*) AS n FROM follows WHERE follower_id = ?');
+const _followeeIds = db.prepare('SELECT followee_id FROM follows WHERE follower_id = ?');
+const isFollowing = (followerId, followeeId) => !!_isFollowing.get(followerId, followeeId);
+const followCounts = (userId) => ({ followers: _followers.get(userId).n || 0, following: _following.get(userId).n || 0 });
+const followingIds = (userId) => _followeeIds.all(userId).map((r) => r.followee_id);
+// Toggle: follow if not already, unfollow if already. Returns the new edge state
+// plus the followee's live follower count. Caller guards against self-follow.
+function toggleFollow(followerId, followeeId, now = Date.now()) {
+  const removed = _delFollow.run(followerId, followeeId).changes > 0;
+  if (!removed) _insFollow.run(followerId, followeeId, now);
+  return { following: !removed, followers: _followers.get(followeeId).n || 0 };
+}
+
+// Community submissions from a specific set of builders (the "Following" feed).
+function listSubmissionsFor(ids, { voterId = 0, limit = 60 } = {}) {
+  if (!ids || !ids.length) return [];
+  const ph = ids.map(() => '?').join(',');
+  const stmt = db.prepare(`
+    SELECT s.id, s.full_name, s.created_at, s.repo_json,
+           u.github_id AS uid, u.login, u.avatar, u.name,
+           COUNT(v.voter_id) AS votes,
+           MAX(CASE WHEN v.voter_id = ? THEN 1 ELSE 0 END) AS voted
+    FROM submissions s
+    JOIN users u ON u.github_id = s.user_id
+    LEFT JOIN votes v ON v.submission_id = s.id
+    WHERE s.user_id IN (${ph})
+    GROUP BY s.id ORDER BY s.created_at DESC LIMIT ?`);
+  return stmt.all(voterId, ...ids, limit).map(shapeSubmission);
+}
+
+// ---- notifications -----------------------------------------------------------
+// Collapse repeats (re-vote, re-follow) onto one row and re-surface it as unread.
+const _addNotif = db.prepare(`
+  INSERT INTO notifications (user_id, type, actor_id, submission_id, created_at, read_at)
+  VALUES (@userId, @type, @actorId, @submissionId, @now, NULL)
+  ON CONFLICT(user_id, type, actor_id, submission_id)
+  DO UPDATE SET created_at = excluded.created_at, read_at = NULL
+`);
+function addNotification({ userId, type, actorId, submissionId = 0 }, now = Date.now()) {
+  if (!userId || userId === actorId) return; // never notify yourself
+  _addNotif.run({ userId, type, actorId, submissionId, now });
+}
+const _listNotifs = db.prepare(`
+  SELECT n.id, n.type, n.created_at, n.read_at, n.submission_id,
+         a.login AS actor_login, a.avatar AS actor_avatar, a.name AS actor_name,
+         s.full_name AS repo
+  FROM notifications n
+  JOIN users a ON a.github_id = n.actor_id
+  LEFT JOIN submissions s ON s.id = n.submission_id
+  WHERE n.user_id = ?
+  ORDER BY n.created_at DESC LIMIT ?
+`);
+const _unread = db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL');
+const _markRead = db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL');
+const unreadCount = (userId) => _unread.get(userId).n || 0;
+const markAllRead = (userId, now = Date.now()) => _markRead.run(now, userId).changes;
+const listNotifications = (userId, limit = 30) => _listNotifs.all(userId, limit).map((n) => ({
+  id: n.id, type: n.type, createdAtMs: n.created_at, read: n.read_at != null, repo: n.repo || null,
+  actor: { login: n.actor_login, avatar: n.actor_avatar, name: n.actor_name },
+}));
+
 module.exports = {
   db, utcDay,
   upsertUser, getUser, getUserByLogin,
-  insertSubmission, submittedToday, submissionByName, listSubmissions, submissionsByUser,
+  insertSubmission, submittedToday, submissionByName, listSubmissions, submissionsByUser, listSubmissionsFor,
   toggleVote,
   reputation, pushedCount, leaderboard,
+  searchBuilders,
+  toggleFollow, isFollowing, followCounts, followingIds,
+  addNotification, listNotifications, unreadCount, markAllRead,
 };
