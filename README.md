@@ -1,156 +1,161 @@
-# RepoScroll 🌀
+# GitHub Doom 🌀
 
-A swipeable, full-screen discovery feed for GitHub repos — TikTok/Tinder UX for
-open-source discovery, now with a **community layer**: a GitHub-connected profile
-per builder, **one repo you own pushed into the shared feed per day**, **upvotes**
-that feed a leaderboard, **following** builders (with a dedicated feed) and
-**notifications**, plus an **Explore** surface for hot/new/top pushes and builder
-search. Starring a repo in-app stars it on your **real GitHub account**.
-([PRD](repo-doomscroll-prd.md))
+**The fastest, most addictive way to discover great open-source projects.**
 
-Built the lazy way: **zero npm dependencies**, one Node stdlib server + one
-vanilla HTML/JS page. No Next.js, no Tailwind, no Framer Motion, no Supabase, no
-Redis. Persistence for community data uses Node 24's **built-in** `node:sqlite`
-— a real database with no `npm install`.
+Doomscroll a vertical feed of GitHub repositories — TikTok-style — star them to
+your **real GitHub account**, save, discuss, and follow builders. Underneath,
+a multi-stage recommender learns from every swipe: what you star, what you
+skip, how long you dwell. Within the same session, the feed adapts.
 
-## Run
+> The product is not a social network with GitHub attached.
+> The product is *discovery*. Every swipe should teach the engine something.
 
-```bash
-node server.js
-```
+---
 
-Requires **Node 24+** (for the built-in `node:sqlite` module). Open
-http://localhost:3000. With no config it serves **sample repos** so you can
-see the UI. For the live feed, starring, profiles, and pushing, add credentials:
+## Quick start (zero setup)
 
 ```bash
-cp .env.example .env      # then fill in the values (instructions inside)
-node --env-file=.env server.js
+npm install
+npm run dev
 ```
 
-## Self-check
+Open http://localhost:3000. With no configuration you get:
+
+- an **embedded Postgres** (PGlite) at `.data/dev.db` — auto-migrated and
+  auto-seeded with a real curated corpus on first request,
+- a working feed with For You / Rising / Fresh tabs, cursor pagination,
+  exploration wildcards, and diversity reranking,
+- search, Explore rails, README sheets.
+
+Sign-in requires the OAuth vars below (starring is a **real** GitHub star and
+therefore needs your account).
+
+## Configuration
+
+Copy [.env.example](.env.example) — every variable is documented there.
 
 ```bash
-node server.js --selftest
+cp .env.example .env.local    # fill in what you need
 ```
 
-Round-trips the session-cookie encryption (raw token **and** the JSON identity
-blob), checks the `owner/repo` input guard, the card normalizer, the taste-first
-ranking blend (incl. HN-style **hot score** monotonicity), the community store
-(daily-push limit, global dedupe, vote toggle, reputation, leaderboard, **follow
-toggle + self-follow guard**, **notifications**, **builder search**), the
-**rate-limit window** and **security headers**, and drives the real HTTP router
-with mock requests — including push ownership/privacy rejection, the feed merge,
-the Following feed, and the Explore sort/filter routes (no socket, network
-stubbed, so it runs in restricted sandboxes on an in-memory DB).
-
-## How the "real star" works
-
-- Connect GitHub via OAuth (scope `public_repo`).
-- The token is encrypted (AES-256-GCM) into an **httpOnly cookie** — never sent
-  to the browser, no database.
-- ⭐ → `PUT /user/starred/{owner}/{repo}`, un-star → `DELETE`, both proxied
-  through the server. Star state per card comes from `GET /user/starred/...`
-  checked once per feed load (client caches — no call per re-render).
-- No shadow star counts: numbers are always GitHub's live values.
-
-## Mapping to the PRD tech stack
-
-| PRD | Here (ponytail) | Why |
+| What | Vars | Required |
 |---|---|---|
-| Framer Motion swipe | CSS `scroll-snap` | native, ~4 lines |
-| Supabase (session/token) | encrypted httpOnly cookie (`crypto`) | no DB for one token |
-| Supabase (community data) | built-in `node:sqlite` (`db.js`) | real DB, zero npm install |
-| Redis cache | in-memory `Map` + 20-min TTL | one process, one pool |
-| Next.js + React + Tailwind | Node `http` + vanilla JS/CSS | no build, no install |
+| GitHub OAuth (sign-in, real stars, daily push) | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | prod |
+| Session + token-at-rest secrets | `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY` (32+ chars each) | prod |
+| Postgres (Neon recommended on Vercel) | `DATABASE_URL` | prod |
+| Corpus ingestion budget boost | `GITHUB_TOKEN` (no scopes needed) | optional |
+| Serverless cache + rate limits | `UPSTASH_REDIS_REST_URL`/`_TOKEN` | optional |
+| Cron auth | `CRON_SECRET` | prod |
+| Recommender debugger access | `ADMIN_LOGINS=login1,login2` | optional |
 
-## Community platform (profiles · daily push · upvotes · follows · discovery)
+**Production refuses to boot** without the mandatory secrets — a forgeable
+session key or plaintext-able tokens are worse than a crash.
 
-The only server-side state is **community data** — personal taste never leaves
-the browser. `db.js` keeps five tables in `node:sqlite`: `users`, `submissions`,
-`votes`, `follows`, and `notifications` (`RS_DB` overrides the path; the self-test
-uses `:memory:`).
+OAuth app settings: callback URL is `<APP_URL>/api/auth/callback`.
 
-- **Identity.** The session cookie now carries an encrypted JSON blob
-  (`{token, id, login, avatar, name}`) so the server knows *who* you are without a
-  `/user` round-trip per request; a legacy raw-token cookie is still accepted.
-- **Profile.** `GET /api/profile?login=` returns live GitHub data + the builder's
-  pushes + **reputation** (Σ upvotes received) + counts + **platform follower/
-  following counts** and whether you follow them. Omit `login` for yourself. The
-  profile view also reuses **Your Stack** and a shareable card.
-- **Daily push.** `GET /api/my-repos` lists your own **public** repos;
-  `POST /api/push?repo=owner/name` verifies **ownership** (`owner.id === you` and
-  not private), enforces **one push per UTC day** (`UNIQUE(user_id, day)`) and
-  **one submission per repo globally** (`UNIQUE(full_name)`), then snapshots the
-  card. A pushed repo enters everyone's feed with a **🚀 built by @you** badge, an
-  upvote pill, and shows up on your profile and the leaderboard.
-- **Upvotes.** `POST /api/vote?repo=owner/name` toggles an upvote
-  (`UNIQUE(submission_id, voter_id)`); `GET /api/leaderboard` ranks the week's top
-  submissions and top builders.
-- **Follows.** `POST /api/follow?login=` toggles a follow edge (guards self-follow,
-  members-only), returning live counts. A **For you / Following** segmented control
-  drives `GET /api/feed?mode=following`, which returns only pushes from builders you
-  follow — a pure signal, no trending fill-in.
-- **Notifications.** An upvote on your push or a new follower creates a
-  notification (repeats collapse onto one row; self-actions ignored). A bell with an
-  unread badge opens the list; `GET /api/notifications` + mark-read on open.
-- **Explore.** `GET /api/submissions?topic=&lang=&sort=hot|new|top` browses
-  community pushes; `GET /api/builders?q=` searches on-platform builders by
-  login/name (ranked by reputation, empty query browses all). The **Explore** sheet
-  folds both in with topic chips that open a filtered feed.
+## Architecture
 
-## Personalization (PRD §7 — client-side, taste-first)
+Read [docs/ULTRA_ARCHITECTURE.md](docs/ULTRA_ARCHITECTURE.md) for the full
+audit + design. Short version:
 
-The feed learns from what you do, entirely in the browser (`localStorage`, no
-tracking, no DB). `public/rank.js` is a pure scoring core shared by the browser
-and the self-check:
+| Layer | Choice |
+|---|---|
+| Framework | Next.js 16 (App Router), React 19, TypeScript strict |
+| Styling / motion | Tailwind CSS v4, `motion` for state-communicating animation |
+| DB | PostgreSQL via Drizzle ORM — Neon-http on Vercel, node-postgres elsewhere, **PGlite embedded for local dev** |
+| Cache / rate limits | Upstash REST if configured, in-memory fallback |
+| Cron | Vercel Cron → `/api/cron/discover` (discovery / tiered stat refresh / velocity) |
+| Tests | Vitest (39 unit + integration tests on real embedded Postgres) |
 
-- **Signals:** starring a repo weights its language/topics **+2**, saving weights
-  its topics **+1**, and scrolling past a card you didn't touch counts as a skip
-  (via `IntersectionObserver`); a language/topic skipped **≥2×** gets **−2**.
-- **Wildcard injection:** every _N_ cards (tunable, default 6) an unfamiliar
-  language is surfaced so the feed never becomes an echo chamber.
-- **Taste-first blend:** each repo's final rank blends three normalized terms with
-  personal taste dominant — `0.55·taste + 0.35·hot + 0.10·velocity`, where **hot**
-  is an HN-style score (`votes / (ageHours + 2)^1.5`) that fuses upvotes and
-  recency. For plain trending repos and voteless pushes the hot term is 0, so a feed
-  with no hot submissions ranks exactly as before; the blend runs in the browser
-  (taste weights never leave it).
-- **Onboarding** seeds those weights up front; **Filter & tune** lets you pin a
-  language/topic (server-side GitHub query) and set the wildcard cadence.
+### The recommender (multi-stage, transparent, versioned)
 
-## Scope
+All ranking logic is pure, typed, and unit-tested (`src/server/reco/`):
 
-**Phase 1 (MVP):** feed (GitHub Search, young + high-star), real star/unstar via
-OAuth, correct star state on load, save-for-later, README bottom sheet, open on
-GitHub, generated language-colored cards, velocity proxy.
+```
+taste profile (long-term ⊕ session, coherence-weighted blend)
+  → STAGE B: candidate pools — taste · topic · collaborative (co-like matrix) ·
+    social (followed builders) · trending · rising · fresh · community pushes ·
+    session continuation · serendipity
+  → filter seen / not-interested
+  → STAGE C: normalized features (language/topic affinity, measured momentum,
+    quality, freshness, engagement-per-impression, novelty, penalties)
+  → STAGE D: weighted score — RANKING_MODEL_VERSION "v1" (src/server/reco/config.ts)
+  → STAGE E: quality-gated epsilon exploration + MMR-style diversity rerank
+  → persist ranked list → cursor pages (no duplicates, instant page 2+)
+```
 
-**Phase 2:** client-side ranking + "feed learns" + wildcard injection (above),
-discovery **streaks**, **weekly recap**, and **Your Stack** — a language
-breakdown of your real GitHub stars (`/api/stack`), with a shareable card.
+Product rules baked in:
 
-**Phase 3:** first-run **onboarding**, **language/topic filters**, **wildcard
-tuning**, and **share** (Web Share API + canvas image, clipboard fallback).
+- **Velocity is never invented.** Star velocity comes only from deltas between
+  *our own recorded snapshots* (`repo_snapshots`), refreshed by cron with
+  hot-repos-first tiering.
+- **No scraping GitHub stargazers.** Collaborative signals come from our own
+  event graph (users who star/save alike → candidate exchange).
+- **Anti-rich-get-richer.** Popularity is log-normalized; repeated exposure
+  decays scores; engagement-per-impression lets a 300-star repo out-rank a
+  100k-star one when it earns it.
+- **"Why am I seeing this?"** every card exposes its source + top features.
+- **Real stars only.** Star = `PUT /user/starred/{owner}/{repo}` via the
+  server-side, encrypted token. Optimistic UI with rollback; unstar exists;
+  GitHub's response is the single source of truth.
 
-**Phase 4 (community platform):** GitHub-connected **profiles** with reputation
-and levels, **one owned repo pushed to the feed per day**, **upvotes** +
-**leaderboard**, taste-first ranking blend, and server-side persistence via
-built-in `node:sqlite`.
+### Events (the fuel)
 
-**Platform upgrade — Harden · Social · Discovery** (see
-[UPGRADE_PLAN.md](UPGRADE_PLAN.md)):
-- **Harden.** Refuse the default `SESSION_SECRET` in production (dev keeps a
-  warning), an in-memory fixed-window **rate limiter** on `/api/push` + `/api/vote`
-  (`429` + `Retry-After`), and **security headers** on every response (CSP with no
-  inline scripts, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, HSTS on HTTPS).
-- **Social.** Follow/unfollow builders + platform counts, a **Following** feed tab,
-  and a notification bell (upvotes on your pushes + new followers).
-- **Discovery.** HN-style **hot score** in the taste-first blend, an **Explore**
-  surface (hot/new/top pushes + builder search), and topic chips that open a
-  filtered feed.
+Impressions, dwell, quick-skips, stars, saves, README opens/dwells, GitHub
+click-throughs, comments, votes, not-interested — batched client-side and
+delivered via `POST /api/events` (zod-validated, sendBeacon on page hide).
+Anonymous sessions get a localStorage client id, so even logged-out scrolling
+personalizes. No fingerprinting.
 
-**Deliberately still skipped:**
-- **Contributor avatars, true weekly star-velocity** (PRD §6) — each needs extra
-  API calls per card / a star-history source; shown as avg-since-created for now.
-- **Horizontal swipe-to-save/skip physics** — vertical scroll + double-tap-to-star
-  + buttons cover the loop; add a gesture handler if the swipe feel matters.
+## Community
+
+- **Comments** — threaded, votable, Top/New, maintainer badge, spam heuristics,
+  rate limits, soft delete, report queue (moderation table).
+- **Daily push** — one owned public repo per user per day (ownership verified
+  live against GitHub), globally unique, quality-gated into the candidate pool.
+- **Follows + notifications** — Following feed tab, collapse-on-repeat
+  notifications for pushes/comments/follows.
+- **Profiles** — developer-centric: pushes, platform followers, taste summary.
+- **Explore** — Rising Now, Underrated (small + fast-growing + well-made, not
+  merely "few stars"), Fresh, Most Saved, Most Discussed, Community Picks.
+- **Recommender debugger** — `/admin/recommender` (ADMIN_LOGINS) shows every
+  recorded request with per-candidate features and the "why".
+
+## Development
+
+```bash
+npm run dev            # feed + auto-seeded embedded Postgres
+npm test               # vitest — ranker, profiles, ingest, DB pipeline
+npm run lint           # eslint (flat config, 0 warnings)
+npm run typecheck      # tsc --noEmit (strict)
+npm run build          # production build
+npm run db:migrate     # apply migrations (external DBs)
+npm run ingest         # run discovery + refresh + velocity locally
+npm run import-legacy  # import the pre-migration SQLite community data
+```
+
+Scripts in `scripts/` talk to the same 3-driver DB layer; when using the local
+PGlite database, stop `next dev` first (PGlite is single-process) — inside the
+dev server the app seeds itself automatically.
+
+## Deployment (Vercel)
+
+1. Push to GitHub, import into Vercel.
+2. Set env vars from the table above (`DATABASE_URL` → a Neon database).
+3. `vercel.json` registers the cron jobs (discovery hourly, stats refresh
+   every 30 min, velocity hourly). Set `CRON_SECRET`.
+4. Add the OAuth callback URL (`https://<app>/api/auth/callback`) in your
+   GitHub OAuth app.
+5. Run migrations once against the production DB:
+   `DATABASE_URL=... npm run db:migrate && DATABASE_URL=... npm run db:seed`
+   (or let the first request bootstrap if you prefer the seed corpus).
+
+## Legacy
+
+The original zero-dependency Node/SQLite app (the audit subject) is preserved
+runnable under [`legacy/`](legacy/) with its own README. The new app imports
+its community data via `npm run import-legacy`.
+
+## License
+
+MIT

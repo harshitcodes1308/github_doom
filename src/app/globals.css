@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+/* GitHub-dark-meets-consumer-discovery design tokens. Restrained surfaces;
+   repo content is the visual star. */
+:root {
+  --bg: #0d1117;
+  --surface: #161b22;
+  --surface-2: #1c2129;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #2f81f7;
+  --star: #e3b341;
+  --success: #3fb950;
+  --danger: #f85149;
+  --velocity: #3fb950;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-star: var(--star);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
+  --font-sans: ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: none;
+}
+
+/* The vertical feed: one card per viewport, scroll-snapped. */
+.feed-scroller {
+  height: 100dvh;
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  scrollbar-width: none;
+}
+.feed-scroller::-webkit-scrollbar {
+  display: none;
+}
+.feed-item {
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  height: 100dvh;
+}
+
+/* README rendered HTML (sanitized server-side) */
+.readme-html h1, .readme-html h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; margin: 1.2em 0 0.6em; font-weight: 600; }
+.readme-html h1 { font-size: 1.4rem; }
+.readme-html h2 { font-size: 1.2rem; }
+.readme-html h3 { font-size: 1.05rem; font-weight: 600; margin: 1em 0 0.4em; }
+.readme-html p { margin: 0.6em 0; line-height: 1.6; }
+.readme-html a { color: var(--accent); }
+.readme-html code { font-family: var(--font-mono); background: var(--surface-2); border-radius: 6px; padding: 0.15em 0.35em; font-size: 0.85em; }
+.readme-html pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 0.9em; overflow-x: auto; margin: 0.8em 0; }
+.readme-html pre code { background: none; padding: 0; }
+.readme-html img { max-width: 100%; border-radius: 8px; }
+.readme-html table { border-collapse: collapse; margin: 0.8em 0; }
+.readme-html th, .readme-html td { border: 1px solid var(--border); padding: 0.4em 0.7em; }
+.readme-html ul, .readme-html ol { padding-left: 1.4em; margin: 0.6em 0; }
+.readme-html ul { list-style: disc; }
+.readme-html ol { list-style: decimal; }
+.readme-html blockquote { border-left: 3px solid var(--border); color: var(--muted); padding-left: 0.9em; margin: 0.7em 0; }
+.readme-html hr { border-color: var(--border); margin: 1.2em 0; }
+
+/* motion safety */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* star burst keyframes */
+@keyframes star-burst {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.45); }
+  100% { transform: scale(1); }
+}
+.animate-star-burst { animation: star-burst 0.45s ease-out; }
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-rise-in { animation: rise-in 0.35s ease-out both; }
+
+@keyframes sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+.animate-sheet-up { animation: sheet-up 0.28s cubic-bezier(0.32, 0.72, 0, 1) both; }

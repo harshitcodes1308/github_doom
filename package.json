@@ -1,11 +1,52 @@
 {
-  "name": "reposcroll",
-  "version": "0.1.0",
-  "description": "A doomscrolling feed for GitHub repos — real stars via OAuth. Zero dependencies.",
-  "engines": { "node": ">=24" },
-  "scripts": {
-    "start": "node server.js",
-    "test": "node server.js --selftest"
+  "name": "github-doom",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The fastest way to discover great open-source projects. A vertical repo feed with real GitHub stars and a native community.",
+  "engines": {
+    "node": ">=20.9"
   },
-  "license": "MIT"
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e": "playwright test",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "db:seed": "tsx scripts/seed.ts",
+    "ingest": "tsx scripts/ingest.ts",
+    "import-legacy": "tsx scripts/import-legacy.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.5.8",
+    "@neondatabase/serverless": "^0.10.4",
+    "drizzle-orm": "^0.45.2",
+    "motion": "^13.2.0",
+    "next": "^16.3.5",
+    "pg": "^8.16.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "sanitize-html": "^2.17.0",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.3.1",
+    "@playwright/test": "^1.56.0",
+    "@tailwindcss/postcss": "^4.2.0",
+    "@types/node": "^24.7.0",
+    "@types/pg": "^8.16.0",
+    "@types/react": "^19.2.5",
+    "@types/react-dom": "^19.2.5",
+    "@types/sanitize-html": "^2.16.0",
+    "dotenv": "^17.4.2",
+    "eslint": "^9.39.0",
+    "eslint-config-next": "^16.3.5",
+    "tailwindcss": "^4.2.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.4"
+  }
 }
