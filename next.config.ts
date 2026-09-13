@@ -1,16 +1,19 @@
 import type { NextConfig } from "next";
 
 // CSP note: App Router injects inline bootstrap scripts (RSC payload); without a
-// per-request nonce (needs middleware) they require 'unsafe-inline'. Everything
-// else is locked to 'self'. README HTML is sanitized server-side before it ever
-// reaches the DOM; images come from GitHub CDN hosts only.
+// per-request nonce (needs middleware) they require 'unsafe-inline'. Development
+// additionally needs 'unsafe-eval' — React's dev-mode debugger uses eval()
+// (never in production, where the CSP stays strict). README HTML is sanitized
+// server-side before it ever reaches the DOM; images come from GitHub CDN
+// hosts only.
+const isDev = process.env.NODE_ENV !== "production";
 const csp = [
   "default-src 'self'",
   "base-uri 'self'",
   "object-src 'none'",
   "frame-ancestors 'none'",
   "form-action 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "connect-src 'self'",
   "img-src 'self' data: https:",
   "font-src 'self' https: data:",
